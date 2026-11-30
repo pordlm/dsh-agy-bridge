@@ -403,6 +403,145 @@ export async function runCatalogTests({
       )
     }
     ctrl.dispose()
+
+    // 4. Capabilities modelEfforts/degradedModels + 3-level fallback + panel effort联动
+    {
+      const stubCtx = { get: () => undefined }
+      const stubBridge = { desktop: { capabilities: () => ({ transports: ['acp'], desktop: false, target: null }) } }
+      const svcCatalog = new AntigravityBridgeService({
+        ctx: stubCtx,
+        bridge: stubBridge,
+        adapter: {
+          getCatalog: async () => ({
+            defaultModel: 'm-four',
+            entries: [
+              { id: 'm-four', name: 'M Four', efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'xhigh' }] },
+              { id: 'm-none', name: 'M None', efforts: [] },
+              { id: 'm-deg', name: 'M Deg', efforts: [], degraded: true },
+            ],
+            degraded: [{ id: 'm-deg' }],
+          }),
+        },
+        config: { models: [], efforts: [] },
+      })
+      const cap1 = await svcCatalog.capabilities({ id: 'agent-1' })
+      check(
+        'web-remote: capabilities omits degraded+empty from modelEfforts, keeps probed empty [], and sets degradedModels',
+        cap1.ok === true &&
+          cap1.capabilities.efforts.join(',') === 'low,medium,high,xhigh' &&
+          cap1.capabilities.modelEfforts['m-four'].length === 4 &&
+          Object.hasOwn(cap1.capabilities.modelEfforts, 'm-none') &&
+          cap1.capabilities.modelEfforts['m-none'].length === 0 &&
+          !Object.hasOwn(cap1.capabilities.modelEfforts, 'm-deg') &&
+          cap1.capabilities.degradedModels.includes('m-deg'),
+      )
+
+      const svcCfgFallback = new AntigravityBridgeService({
+        ctx: stubCtx,
+        bridge: stubBridge,
+        adapter: { getCatalog: async () => { throw new Error('probe_down') } },
+        config: { models: ['m-cfg'], efforts: ['medium', 'high'] },
+      })
+      const cap2 = await svcCfgFallback.capabilities({ id: 'agent-1' })
+      check(
+        'web-remote: capabilities falls back to config.efforts on catalog error',
+        cap2.ok === true &&
+          cap2.capabilities.efforts.join(',') === 'medium,high' &&
+          Object.keys(cap2.capabilities.modelEfforts).length === 0,
+      )
+
+      const svcLowFallback = new AntigravityBridgeService({
+        ctx: stubCtx,
+        bridge: stubBridge,
+        adapter: { getCatalog: async () => { throw new Error('probe_down') } },
+        config: { models: [], efforts: [] },
+      })
+      const cap3 = await svcLowFallback.capabilities({ id: 'agent-1' })
+      check(
+        'web-remote: capabilities falls back to [low] when catalog and config.efforts are empty',
+        cap3.ok === true && cap3.capabilities.efforts.join(',') === 'low',
+      )
+
+      let refreshCalls = 0
+      const effortBridge = {
+        available: true,
+        capabilities: async () => ({
+          ok: true,
+          capabilities: {
+            transports: ['acp'],
+            models: ['m-four', 'm-none', 'm-deg', 'm-missing'],
+            efforts: ['low'],
+            modelEfforts: {
+              'm-four': ['low', 'medium', 'high', 'xhigh'],
+              'm-none': [],
+            },
+            degradedModels: ['m-deg'],
+            attachments: { pathRefs: true, uploadReceipt: false },
+          },
+        }),
+        refreshModels: async () => {
+          refreshCalls += 1
+          return {
+            ok: true,
+            models: [{ id: 'm-four' }, { id: 'm-none' }, { id: 'm-deg' }, { id: 'm-missing' }],
+            efforts: ['low'],
+            modelEfforts: {
+              'm-four': ['low', 'medium', 'high', 'xhigh'],
+              'm-none': [],
+              'm-missing': ['medium'],
+            },
+            degradedModels: ['m-deg'],
+            degraded: [{ id: 'm-deg' }],
+            elapsedMs: 10,
+          }
+        },
+        status: async () => ({ ok: true, view: { state: 'idle' } }),
+        reply: async () => ({ ok: true, available: false }),
+        activity: async () => ({ ok: true, events: [], thoughts: [] }),
+        authStatus: async () => ({ ok: true, status: 'unknown' }),
+      }
+      const effortCtrl = panelMod.createPanelController({ bridge: effortBridge, sessionId: 'sess-effort-1' })
+      await effortCtrl.refreshCapabilities()
+      effortCtrl.setModel('m-four')
+      const setHighOk = effortCtrl.setEffort('high')
+      const setBadOk = effortCtrl.setEffort('nonexistent')
+      effortCtrl.setModel('m-deg')
+      await new Promise((r) => setTimeout(r, 10))
+      const afterDeg = effortCtrl.getState()
+      const React = {
+        createElement: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+        useRef: (v) => ({ current: v === null ? effortCtrl : v }),
+        useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+        useEffect: () => {},
+      }
+      const Panel = panelMod.createPanelComponent({ React, translate: createTranslator(), bridge: effortBridge })
+      const treeDeg = Panel({ sessionId: 'sess-effort-1', controller: effortCtrl })
+      const findByProp = (node, key, val) => {
+        if (!node || typeof node !== 'object') return null
+        if (Array.isArray(node)) { for (const n of node) { const f = findByProp(n, key, val); if (f) return f } return null }
+        if (node.props?.[key] === val) return node
+        return findByProp(node.props?.children, key, val)
+      }
+      const degCap = panelMod.resolveEffortCapability(afterDeg.capabilities, 'm-deg')
+      const degHint = findByProp(treeDeg, 'data-testid', 'effort-model-degraded')
+      effortCtrl.setModel('m-none')
+      const treeNone = Panel({ sessionId: 'sess-effort-1', controller: effortCtrl })
+      const noneHint = findByProp(treeNone, 'data-testid', 'effort-model-unsupported')
+      effortCtrl.dispose()
+      check(
+        'panel: degraded+empty falls back to top-level efforts with degraded hint; probed empty shows unsupported hint',
+        setHighOk === true &&
+          setBadOk === false &&
+          afterDeg.effort === 'high' &&
+          afterDeg.capabilities.models.length === 4 &&
+          refreshCalls >= 1 &&
+          degCap.modelKnown === false &&
+          degCap.degraded === true &&
+          degCap.efforts.join(',') === 'low' &&
+          degHint !== null &&
+          noneHint !== null,
+      )
+    }
   }
 }
 

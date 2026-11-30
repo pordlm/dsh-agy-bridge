@@ -45,7 +45,13 @@ Google 上游模型接口，也不读取登录凭据。
   或 prompt 请求在写入前失败），可安全重试。
 - `accepted`：prompt 请求已写入子进程，等待对应的 `session/prompt` 结束。
 - `acceptance_unknown`：prompt 可能已送达但结果不明（传输中断、旧进程退出、
-  插件在 prompt 期间重启）。**不会自动重发**；保留 lock，避免同会话并发覆盖。
+  插件在 prompt 期间重启）。**派发/session-prompt 层为一次性失败、可观测、不会自愈、不会自动重发**；
+  保留 Bridge 侧 `state.locks`（`state.json`），避免同会话并发覆盖，需外层核对后决定是否重试或通过
+  `antigravity_cancel` 显式解除 Bridge 侧占用（`acp_released_by_user` / `desktop_released_by_user`；注：原生 provider 账本 `native-sessions.json` 的 `inFlight` 仍受 `AGY_ACP_RESET_BUSY` 保护，不受 `antigravity_reset_session` 强制解除）。
+- `lastInterrupt` 与 `wakeFailureCount`（可观测字段，无异常时省略）：
+  - `lastInterrupt`：`{ at, phase: 'before_write' | 'after_write', code, message }`（`message` ≤ 500 字，不含正文），记录派发/恢复/关闭期间最近一次打断；
+  - `wakeFailureCount`：记录 `maybeWake` 实际唤醒投递异常的累计次数（内存可读、尽力落盘；owner 暂未就绪时的 `pending` 正常轮询投递不计入，该轮询属既定投递等待而非派发自愈）。
+- 面板能力 `capabilities()` / `refreshModels()` 思考强度兜底顺序：优先取 `model-catalog` 每模型的 `efforts`（输出 `modelEfforts`、`degradedModels`），当前模型未命中时顶层 `efforts` 按「目录 `entries[].efforts` → `config.efforts` → `['low']`」三级兜底；绝不清空列表，也不静默丢弃已选 `effort`。
 - `failed`：请求已结束但没有可交付最终回复；不唤醒。
 - `replied`：有最终回复，缓存在 job 上；等待超时也不会消费。
 

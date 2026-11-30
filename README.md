@@ -117,7 +117,7 @@ Connects DeepSeek Harness to the local Antigravity CLI through the official `agy
 
 - **实时发现与降级**：`lib/model-catalog.js` 通过单次 `session/new` 返回的 `configOptions` 获取模型清单，并在同一 scratch 会话内轮询 `set_config_option` 补齐 `effort`（单模型超时默认 `6000ms`）。单模型超时或失败仅将其标记为 `degraded`（保留 `reason`/`timedOut`/`elapsedMs`/`message`），不拖垮整个目录。
 - **TTL 与缓存边界**：全成功 TTL 为 `300s`，存在 `degraded` 条目时走 `30s` 短退避；`entries.length === 0` 绝不写盘；磁盘快照仅作失败 fallback；`resolveModel` 未命中且已过冷却窗时触发重探。
-- **面板刷新与宿主缓存边界**：Web 面板顶部 CLI 状态卡片按钮行（`.antigravity-cli-status__actions`）提供「刷新模型目录」按钮，调用只读 `refreshModels` 端点（单飞 + 频控，不触发 `session/prompt`，不改当前会话/模型/effort）；成功显示模型数与耗时，失败保留上次列表并标注「上次可用 HH:mm:ss」与错误码。注意：宿主前端模型选择器（`dsh-client-ui-model-selection`）按会话持有 `ModelDirectory` 内存快照，刷新只保证 bridge 侧与本面板即时新鲜，主聊天模型选择器若未更新需重开面板或刷新页面。
+- **面板刷新与宿主缓存边界**：Web 面板顶部 CLI 状态卡片按钮行（`.antigravity-cli-status__actions`）提供「刷新模型目录」按钮，调用只读 `refreshModels` 端点（单飞 + 频控，不触发 `session/prompt`，不改当前会话/模型/effort）；成功显示模型数与耗时，失败保留上次列表并标注「上次可用 HH:mm:ss」与错误码。面板思考强度（`effort`）跟随当前选中模型的目录探测结果（`modelEfforts` / `degradedModels`），未命中或目录降级时按 `config.efforts → ['low']` 兜底，不支持或降级时给出明确提示且不清空列表、不静默丢弃已选强度。注意：宿主前端模型选择器（`dsh-client-ui-model-selection`）按会话持有 `ModelDirectory` 内存快照，刷新只保证 bridge 侧与本面板即时新鲜，主聊天模型选择器若未更新需重开面板或刷新页面。
 
 ## 7. 多轮语义与绑定账本
 
@@ -158,6 +158,7 @@ Connects DeepSeek Harness to the local Antigravity CLI through the official `agy
 3. **桌面通道仅单轮真机验证**：多轮连续对话、权限卡、多窗口选择与模型切换尚未经过真机验证。
 4. **`ui-gate` 存在 1 条既有失败**：`scripts/ui-model-integration.test.mjs:872` 的 slot 断言存在 1 条既有失败，与插件功能无关。
 5. **成员会话开局失败无法自愈**：成员会话一旦在开局阶段失败，不会在原会话内自动恢复，需新建会话重新开始。
+6. **派发/session-prompt 层失败不自愈（安全边界）**：当上游网关、唤醒层或本地 `agy` 子进程在派发返回前被打断时，插件只在对应 job 中留下一次可观测的失败记录（`lastInterrupt` / 内存可读并尽力落盘的 `wakeFailureCount`），在派发 / `session/prompt` 层属于一次性失败、不会自愈（仅唤醒投递在 owner 暂未就绪时保留既有 `pending` 等待轮询，不代表已恢复），需由外层（调用方、队长或用户）核对状态后显式重试。插件绝不自动重发 `session/prompt`，因为中断后无法证明对端 agent 未执行该请求。另：`antigravity_cancel` 仅释放 Bridge 侧 `state.locks`（`state.json`），与原生 provider 账本（`native-sessions.json`）相互独立。
 
 ## 11. 测试与验证
 

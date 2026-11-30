@@ -194,10 +194,14 @@ node scripts/build-portable.mjs --verify-only  # ENTRIES=29 VERSION=0.5.6
 | 现象 | 原因 | 处置 |
 |---|---|---|
 | `EBUSY ... conversation_summaries.db` | agy 子进程未真正退出就删临时目录 | 0.5.4 已修（等 exit→SIGKILL→`taskkill /PID /T /F`→重试）；仍复现时按日志里的 PID 精确处理，**禁止按进程名杀** |
-| job 卡 `acceptance_unknown` 且占锁 | 上一轮受理未确认 | 0.5.4 起 `antigravity_cancel` 可解除桥侧占用 |
+| job 卡 `acceptance_unknown` 且占锁 | 上一轮受理未确认 | 0.5.4 起桌面 job、0.5.7 起 ACP `acceptance_unknown` job 均可通过 `antigravity_cancel` 解除桥侧占用（`desktop_released_by_user` / `acp_released_by_user`） |
 | 面板模型目录消失/报错 | 探测失败 | 重试「刷新模型目录」；解析失败会保留上次列表 |
 | 桌面发送一直 `desktop_target_unverified` | 窗口重建/URI 带 query 差异 | 重新 `pin`；确认会话页与侧栏 URI 归一后一致 |
 | `state.json.log` 过大 | 未轮转 | 停插件后改名/删除旧日志 |
+| 唤醒/派发被打断（`502` / `ACP session/new: Internal error` / `unexpected end of JSON input`） | 上游网关、唤醒层截断或并发共用同一 `--gemini-dir` | 核对 `lastInterrupt` / `wakeFailureCount` 后由外层显式重试；多成员并发时先排查是否共用 `--gemini-dir` |
+
+> **关于唤醒/派发被打断（如 `unexpected end of JSON input` / `502` / `ACP session/new: Internal error`）**：
+> 若打断发生在派发返回前，插件侧只会在上层 job 中留下一次可观测的失败记录（含 `lastInterrupt` 与内存可读/尽力落盘的 `wakeFailureCount`）。**在派发 / `session/prompt` 层，失败是一次性的、可观测的、不会自愈**（仅唤醒投递在 owner 暂未就绪时保留既有 `pending` 轮询，不代表派发自愈或已恢复），需要外层（成员唤醒、队长或用户）核对后显式重试或先排查上游（多成员并发时优先排查是否共用同一个 `--gemini-dir`）。插件刻意绝不自动重发 `session/prompt`，因为在传输或进程中断后无法证明对端 agent 没有执行该轮请求，这是不可突破的安全边界。另：`antigravity_cancel` 仅释放 Bridge 侧 `state.locks`（`state.json`），与原生 provider 账本（`native-sessions.json`，遇 `inFlight` 仍报 `AGY_ACP_RESET_BUSY`）相互独立。
 
 ---
 

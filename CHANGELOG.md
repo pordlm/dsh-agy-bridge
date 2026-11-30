@@ -5,6 +5,18 @@ All notable changes to `dsh-agy-bridge` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.7] - 2026-11-30
+
+### Fixed
+- **面板思考强度按模型目录动态呈现**：`lib/web-remote.js` 的 `capabilities()` 与 `refreshModels()` 优先从 `model-catalog` 读取每模型的 `efforts`（新增 `modelEfforts` / `degradedModels`，顶层 `efforts` 按「目录优先 → `config.efforts` → `['low']`」三级兜底）；`client/panel.js` 渲染与 `setEffort()` 校验改为同源，切换模型时自动联动对应强度档位（`low / medium / high / xhigh`），不支持或探测降级时显示明确提示且不清空列表、不静默丢弃已选强度。
+- **桥重载/关闭不再导致旧 job 永久占锁**：`Bridge.dispose()` 在关闭前记录中断信息并结束在途任务，同时为无在途观察的 ACP `acceptance_unknown` job 补齐 `antigravity_cancel` 显式解除桥侧锁路径（`acp_released_by_user`，只释放桥侧占用、不重发）。
+
+### Added
+- **打断与唤醒失败可观测字段**：在 `Bridge` job 记录与 `antigravity_read` / `antigravity_list` / Web 视图中按需暴露 `lastInterrupt`（`{ at, phase: 'before_write' | 'after_write', code, message }`）与 `wakeFailureCount`，无异常时省略；同步在 `antigravity_relay_brief` 与文档中明确「失败一次性、可观测、不自愈、需外层重试，插件不自动重发 `session/prompt`」。
+
+### Changed
+- 版本号 `0.5.6` → `0.5.7`；工具数保持 9 个，`peerDependencies` 与 `engines` 不变。
+
 ## [0.5.6] - 2026-11-26
 
 ### Fixed

@@ -2081,6 +2081,132 @@ async function main() {
       `tools=${result.tools.join(',')} failures=${result.failures}`,
     )
   }
+
+  // 34. Interrupt observability (lastInterrupt / wakeFailureCount), dispose() lock release, and ACP acceptance_unknown cancel.
+  {
+    const temp = mkdtempSync(join(tmpdir(), 'ag-bridge-interrupt-obs-'))
+    const stateFile = join(temp, 'state.json')
+    const agent = { id: 'agent-a', followup: () => { throw new Error('wake_boom') } }
+    const ctx = { agents: { get: (id) => (String(id) === 'agent-a' ? agent : undefined) } }
+    const bridge = new Bridge(ctx, defaultConfig({
+      stateFile,
+      backend: {},
+      messageFactory: ({ content, source }) => ({ content, source }),
+    }))
+    try {
+      const clean = bridge.beginSend({ agentId: 'agent-a', message: 'clean', requested: {} })
+      const cleanView = bridge.view(clean.job)
+      check(
+        'clean job omits lastInterrupt and wakeFailureCount',
+        !Object.hasOwn(cleanView, 'lastInterrupt') && !Object.hasOwn(cleanView, 'wakeFailureCount'),
+      )
+
+      const beforeFail = bridge.beginSend({ agentId: 'agent-a', message: 'before', requested: {} })
+      bridge.failJob(beforeFail.job, Object.assign(new Error('bad_session'), { code: 'session_create_failed', phase: 'before_write' }))
+      const beforeView = bridge.view(beforeFail.job)
+      check(
+        'before_write failJob records lastInterrupt with phase=before_write',
+        beforeView.lastInterrupt?.phase === 'before_write' && beforeView.lastInterrupt?.code === 'session_create_failed',
+      )
+
+      const afterFail = bridge.beginSend({ agentId: 'agent-a', message: 'after', requested: {} })
+      bridge.markAccepted(afterFail.job, { conversationId: 'conv-after-1' })
+      bridge.failJob(afterFail.job, Object.assign(new Error('stream_cut'), { code: 'acp_exited' }))
+      const afterView = bridge.view(afterFail.job)
+      check(
+        'after_write failJob records lastInterrupt with phase=after_write',
+        afterView.lastInterrupt?.phase === 'after_write' && afterView.lastInterrupt?.code === 'acp_exited',
+      )
+      const cancelRes = await bridge.cancelJob(afterFail.job)
+      check(
+        'cancelJob releases ACP acceptance_unknown lock with acp_released_by_user',
+        cancelRes.released === true &&
+          cancelRes.settled === true &&
+          afterFail.job.status === 'failed' &&
+          afterFail.job.code === 'acp_released_by_user' &&
+          !bridge.state.locks['conv-after-1'],
+      )
+
+      const wakeJob = bridge.beginSend({ agentId: 'agent-a', message: 'wake', requested: {} })
+      bridge.markAccepted(wakeJob.job, {})
+      bridge.finishReply(wakeJob.job, { text: 'done', stopReason: 'end_turn' })
+      await bridge.maybeWake(wakeJob.job)
+      const wakeView = bridge.view(wakeJob.job)
+      check('maybeWake failure increments wakeFailureCount', wakeView.wakeFailureCount === 1, String(wakeView.wakeFailureCount))
+
+      const creatingJob = bridge.beginSend({ agentId: 'agent-a', message: 'creating', requested: {} })
+      const promptingJob = bridge.beginSend({ agentId: 'agent-a', message: 'prompting', requested: {} })
+      bridge.markAccepted(promptingJob.job, { conversationId: 'conv-disp-1' })
+      const idleUnknown = bridge.beginSend({ agentId: 'agent-a', message: 'idle-unknown', requested: {} })
+      bridge.markAccepted(idleUnknown.job, { conversationId: 'conv-idle-1' })
+      bridge.failJob(idleUnknown.job, Object.assign(new Error('late_cut'), { code: 'acp_exited' }))
+      bridge.dispose()
+      const disk = JSON.parse(readFileSync(stateFile, 'utf8'))
+      check(
+        'dispose persists before_write as not_sent and after_write (including idle acceptance_unknown) as failed/bridge_disposed and releases locks',
+        disk.jobs[creatingJob.job.jobId].status === 'not_sent' &&
+          disk.jobs[creatingJob.job.jobId].lastInterrupt?.phase === 'before_write' &&
+          disk.jobs[promptingJob.job.jobId].status === 'failed' &&
+          disk.jobs[promptingJob.job.jobId].code === 'bridge_disposed' &&
+          disk.jobs[promptingJob.job.jobId].lastInterrupt?.phase === 'after_write' &&
+          disk.jobs[idleUnknown.job.jobId].status === 'failed' &&
+          disk.jobs[idleUnknown.job.jobId].code === 'bridge_disposed' &&
+          disk.jobs[idleUnknown.job.jobId].lastInterrupt?.phase === 'after_write' &&
+          !disk.locks['conv-disp-1'] &&
+          !disk.locks['conv-idle-1'],
+      )
+    } finally {
+      bridge.dispose()
+      rmSync(temp, { recursive: true, force: true })
+    }
+  }
+
+  // 35. F2: cancelJob rejects in-flight configuring phase; dispose during createSession aborts dispatch before promptSession.
+  {
+    const temp = mkdtempSync(join(tmpdir(), 'ag-bridge-cancel-race-'))
+    const stateFile = join(temp, 'state.json')
+    let promptCalls = 0
+    let releaseCreate
+    const createGate = new Promise((resolve) => { releaseCreate = resolve })
+    const backend = {
+      createSession: async () => {
+        await createGate
+        return { sessionId: 'conv-race-1', configOptions: [] }
+      },
+      promptSession: async () => {
+        promptCalls += 1
+        return { stopReason: 'end_turn', text: 'should-not-happen', tools: [], permissions: [] }
+      },
+    }
+    const ctx = { agents: { get: () => undefined } }
+    const bridge = new Bridge(ctx, defaultConfig({ stateFile, backend }))
+    try {
+      const cfgJob = bridge.beginSend({ agentId: 'agent-a', message: 'cfg', requested: {} })
+      cfgJob.job.phase = 'configuring'
+      const cfgCancel = await bridge.cancelJob(cfgJob.job)
+      check(
+        'cancelJob keeps in-flight configuring job as not_cancellable',
+        cfgCancel.error?.code === 'not_cancellable' && cfgJob.job.status === 'acceptance_unknown',
+      )
+
+      const race = bridge.beginSend({ agentId: 'agent-a', message: 'race', requested: {} })
+      const dispatchPromise = bridge.dispatch(race.job, { message: 'race', requested: {}, attachments: [], cwd: temp })
+      await sleep(10)
+      bridge.dispose()
+      releaseCreate()
+      await dispatchPromise
+      const disk = JSON.parse(readFileSync(stateFile, 'utf8'))
+      check(
+        'dispose during createSession aborts dispatch before promptSession and releases locks',
+        promptCalls === 0 &&
+          disk.jobs[race.job.jobId].status === 'not_sent' &&
+          !disk.locks['conv-race-1'],
+      )
+    } finally {
+      bridge.dispose()
+      rmSync(temp, { recursive: true, force: true })
+    }
+  }
 }
 
 await main()

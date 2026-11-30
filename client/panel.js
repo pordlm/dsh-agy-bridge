@@ -204,6 +204,22 @@ export function isAbsoluteHostPath(value) {
   return /^[a-zA-Z]:[\\/]/.test(text) || text.startsWith('\\\\');
 }
 
+export function resolveEffortCapability(capabilities, model) {
+  const selected = typeof model === 'string' ? model : '';
+  const map = capabilities && capabilities.modelEfforts;
+  const degraded =
+    selected !== '' && Array.isArray(capabilities && capabilities.degradedModels) && capabilities.degradedModels.includes(selected);
+  if (selected !== '' && map && typeof map === 'object' && Object.hasOwn(map, selected)) {
+    const list = Array.isArray(map[selected]) ? map[selected] : [];
+    return { efforts: list, modelKnown: true, degraded };
+  }
+  return {
+    efforts: capabilities && Array.isArray(capabilities.efforts) ? capabilities.efforts : [],
+    modelKnown: false,
+    degraded,
+  };
+}
+
 export function createPanelController(options = {}) {
   const {
     bridge,
@@ -973,20 +989,32 @@ export function createPanelController(options = {}) {
   }
 
   function setModel(model) {
-    const models = state.capabilities ? state.capabilities.models : null;
+    const caps = state.capabilities;
+    const models = caps ? caps.models : null;
     const value = typeof model === 'string' ? model : '';
     if (value !== '' && (!Array.isArray(models) || !models.includes(value))) {
       patch({ error: 'unsupported_capability', notice: 'model' });
       return false;
     }
     patch({ model: value });
+    if (
+      value !== '' &&
+      !state.refreshingModels &&
+      typeof bridge.refreshModels === 'function' &&
+      (!caps ||
+        !caps.modelEfforts ||
+        !Object.hasOwn(caps.modelEfforts, value) ||
+        (Array.isArray(caps.degradedModels) && caps.degradedModels.includes(value)))
+    ) {
+      void refreshModels();
+    }
     return true;
   }
 
   function setEffort(effort) {
-    const efforts = state.capabilities ? state.capabilities.efforts : null;
+    const { efforts } = resolveEffortCapability(state.capabilities, state.model);
     const value = typeof effort === 'string' ? effort : '';
-    if (value !== '' && (!Array.isArray(efforts) || !efforts.includes(value))) {
+    if (value !== '' && !efforts.includes(value)) {
       patch({ error: 'unsupported_capability', notice: 'effort' });
       return false;
     }
@@ -1207,13 +1235,20 @@ export function createPanelController(options = {}) {
         degraded,
         count: nextModels.length,
       };
+      const nextCapabilities = {
+        ...(state.capabilities || {}),
+        models: nextModels,
+        ...(Array.isArray(result.efforts) ? { efforts: result.efforts } : {}),
+        ...(result.modelEfforts && typeof result.modelEfforts === 'object' ? { modelEfforts: result.modelEfforts } : {}),
+        ...(Array.isArray(result.degradedModels) ? { degradedModels: result.degradedModels } : {}),
+      };
       patch({
         refreshingModels: false,
         modelsRefreshMeta: meta,
         modelsLastSuccessAt: now(),
         modelsStale: false,
         modelsRefreshError: null,
-        capabilities: { ...(state.capabilities || {}), models: nextModels },
+        capabilities: nextCapabilities,
       });
       return { ok: true, models: nextModels, ...meta };
     } catch (error) {
@@ -1577,7 +1612,8 @@ export function createPanelComponent({ React, translate = createTranslator(), br
     const desktopTarget = state.desktopPinTarget || (capabilities && capabilities.target) || null;
     const isDesktop = state.transport === 'desktop';
     const models = capabilities && Array.isArray(capabilities.models) ? capabilities.models : null;
-    const efforts = capabilities && Array.isArray(capabilities.efforts) ? capabilities.efforts : null;
+    const effortCapability = resolveEffortCapability(capabilities, state.model);
+    const efforts = capabilities ? effortCapability.efforts : null;
     const pathRefsSupported = Boolean(capabilities && capabilities.attachments && capabilities.attachments.pathRefs);
     const uploadSupported = Boolean(
       !isDesktop && capabilities && capabilities.attachments && capabilities.attachments.uploadReceipt && (getUploader || uploader),
@@ -1737,7 +1773,16 @@ export function createPanelComponent({ React, translate = createTranslator(), br
               h('option', { value: '' }, t('effort.auto')),
               efforts.map((value) => h('option', { key: value, value }, value)),
             )
-          : h('span', { className: 'antigravity-bridge__hint' }, t('effort.unsupported')),
+          : effortCapability.modelKnown
+            ? h(
+                'span',
+                { className: 'antigravity-bridge__hint', 'data-testid': 'effort-model-unsupported' },
+                t(effortCapability.degraded ? 'effort.modelDegraded' : 'effort.modelUnsupported'),
+              )
+            : h('span', { className: 'antigravity-bridge__hint' }, t('effort.unsupported')),
+      !isDesktop && effortCapability.degraded && efforts && efforts.length > 0
+        ? h('span', { className: 'antigravity-bridge__hint', 'data-testid': 'effort-model-degraded' }, t('effort.modelDegraded'))
+        : null,
     );
 
     const formatDesktopError = (err) => {
