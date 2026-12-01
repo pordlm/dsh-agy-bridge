@@ -479,6 +479,62 @@ export async function runOutputCheck(options = {}) {
     assertCond('permission recent is empty', Array.isArray(permissionOut.recent) && permissionOut.recent.length === 0)
     checkOutput('antigravity_permission', permissionTool.output.schema, permissionOut)
 
+    // 9b-perm. Pending/last permission shapes must stay inside the declared output schema.
+    // The stub backend never emits request_permission, so this validates the exact field
+    // shapes the Bridge writes (bridge.js finishPermission / requestPermission) against the
+    // schemas antigravity_read / antigravity_wait / antigravity_list declare.
+    {
+      const pendingSample = {
+        permissionId: 'perm-1',
+        jobId: sendOut.jobId,
+        sessionId: 'acp-out-1',
+        toolCallId: 'tc-1',
+        title: 'run: mkdir demo',
+        kind: 'execute',
+        options: [{ optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' }],
+        requestedAt: 1,
+        expiresAt: 2,
+      }
+      const lastSample = {
+        permissionId: 'perm-1',
+        title: 'run: mkdir demo',
+        decision: 'rejected',
+        decidedBy: 'timeout',
+        optionId: '',
+        decidedAt: '2026-12-01T00:00:00.000Z',
+      }
+      const withPending = {
+        ...deepCopy(readSettled),
+        pendingPermission: pendingSample,
+        lastPermission: lastSample,
+        permissionPending: true,
+        pendingCount: 1,
+      }
+      checkOutput('antigravity_read', readTool.output.schema, withPending)
+      checkOutput('antigravity_wait', waitTool.output.schema, withPending)
+      assertCond(
+        'read schema declares pendingPermission',
+        Object.hasOwn(readTool.output.schema.properties ?? {}, 'pendingPermission'),
+      )
+      assertCond(
+        'read schema declares pendingCount',
+        Object.hasOwn(readTool.output.schema.properties ?? {}, 'pendingCount'),
+      )
+      const listWithPending = deepCopy(listOut)
+      if (listWithPending.jobs.length > 0) {
+        listWithPending.jobs[0].pendingPermission = {
+          permissionId: 'perm-1',
+          title: 'run: mkdir demo',
+          toolCallId: 'tc-1',
+          kind: 'execute',
+          requestedAt: 1,
+          expiresAt: 2,
+        }
+        listWithPending.jobs[0].lastPermission = lastSample
+      }
+      checkOutput('antigravity_list', listTool.output.schema, listWithPending)
+    }
+
     // 9c. headless run, dry-run only: renders argv/stdin without spawning anything.
     const runTool = harness.tools.get('antigravity_run')
     const runOut = await runTool.execute({ message: 'hello headless', dry_run: true, timeout_sec: 30 }, exec)
