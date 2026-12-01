@@ -7,7 +7,7 @@
 
 ## 1. 它是什么
 
-DSH 插件 `dsh-agy-bridge` 把任务派给**本机 Antigravity（agy）**执行体，再把原文结果带回 DSH。
+DSH 插件 `@pordlm/dsh-antigravity-bridge`（0.6.0 及更早叫 `dsh-agy-bridge`）把任务派给**本机 Antigravity（agy）**执行体，再把原文结果带回 DSH。
 
 三条链路，按优先级：
 
@@ -132,7 +132,7 @@ antigravity_desktop_pin({ action: 'pin' })      # 校验后固定（pid→启动
 antigravity_send({ transport: 'desktop', message: '...', path_refs: [...] })
 ```
 
-限制（0.5.6 现状）：
+限制（桌面通道现状，0.6.1 未变）：
 - 不支持 `model`/`effort`、不支持原生附件；只认 `path_refs`。
 - 真机**只验证了单轮**：pin → 键盘注入 → 读回 → 点 Send → 归属交付（回复「好的」）；多轮、权限卡、多窗口、模型切换未验证。
 - busy 状态应用不暴露，归属靠「新 user 回合锚点 + 其后 assistant 回合 + 两次空闲快照一致」的启发式。
@@ -152,7 +152,8 @@ antigravity_send({ transport: 'desktop', message: '...', path_refs: [...] })
 | `state.json` | job/锁/墓碑 | 带 `machineId`；**异机文件整份隔离**为 `state.foreign-<id>-<ts>.json`，内存从空开始 |
 | `native-sessions.json` | 会话绑定账本 | 同样按 machineId 隔离；无 machineId 的旧文件按 legacy 采用并补写 id |
 | `desktop-target.json` | 运行期窗口 pin | 校验失败/异机→隔离，发送报 `desktop_target_not_configured` |
-| `state.json.log` | 调试日志 | 会持续增长（本机已 ~1 GB），需要时自行轮转 |
+| `state.json.log` | 调试日志 | 0.6.1 起按大小轮转：默认 10 MiB、保留 3 个（`logMaxBytes` / `logKeep` 可调，`logMaxBytes: 0` 关闭）；多实例共享同一 state 目录时轮转为 **best-effort** |
+| `agy-data/<label\|v1>-<fp12>/` | 受管 agy 数据目录（0.6.0 opt-in） | 仅 `agyIsolation: 'per-instance'` 时生成；内含 `.bridge-agy-data.json` 标记；`agyDataGcRetain` 只在无在途 job 时清理 >7 天的受管目录，显式 `agyDataDir` 永不参与 GC |
 
 隐私规则：
 - **便携包不含任何个人数据**：打包器有白名单 + 黑名单（`machine.json`/`state.json`/`native-sessions.json`/`desktop-target.json`/`*.bak`/`*.tmp`/`*.foreign-*`/`*.corrupt-*` 一律不得入包）；`--verify-only` 会点名违规文件并非 0 退出。
@@ -164,28 +165,34 @@ antigravity_send({ transport: 'desktop', message: '...', path_refs: [...] })
 ## 10. 部署与验证（改完代码后）
 
 1. 备份现网包：`package.backup-<ts>`。
-2. 同步 `lib/ client/ locale/ docs/ preset/ package.json` 到加载目录（本机为 junction `D:\dsh-home\profiles\web\node_modules\dsh-agy-bridge` → `desktop-staging\verification\releases\web-local-0.3.0\package`）。
+2. 同步 `lib/ client/ locale/ docs/ preset/ package.json` 到加载目录（本机为 junction `D:\dsh-home\profiles\web\node_modules\dsh-agy-bridge` → `desktop-staging\verification\releases\web-local-0.3.0\package`）。注意 0.6.1 起仓库包名是 `@pordlm/dsh-antigravity-bridge`，**部署目录的 junction 名与 profile 里的 include id 仍是旧的**，改名切换要按 [RENAME-MIGRATION.md](RENAME-MIGRATION.md) §profile 一起做。
 3. 逐文件 SHA256 对比，必须全 MATCH（`cordis.patch.yml` 属部署 patch，差异保留）。
 4. `plugin_manager` 关闭再开启 `include:antigravity-bridge`（会热重载两次 applied）。
 5. 便宜工具验证：`antigravity_relay_brief` / `antigravity_config`。
 6. 请用户刷新面板再验 UI。
 
-十条门禁（全 EXIT=0 才算绿）：
+十六条门禁（全 EXIT=0 才算绿；计数以脚本输出为准）：
 
 ```powershell
+node scripts/build-client.mjs --check            # bundle 漂移门禁（不写盘）
 node scripts/machine-identity-test.mjs      # 11
-node scripts/offline-test.mjs               # 262
+node scripts/offline-test.mjs               # 384（含并发隔离、权限卡片、MCP 注入/同仓 server、日志轮转）
+node scripts/headless-test.mjs              # 53（假 agy --print：argv 形状/超时/截断/环境过滤/续写）
 node scripts/round2-test.mjs                # 21  （加 --live 才连真机）
-node scripts/tool-call-bridge-test.mjs      # 63
+node scripts/tool-call-bridge-test.mjs      # 64
 node scripts/desktop-test.mjs               # 61
 node scripts/catalog-test.mjs               # PASS
 node scripts/wake-member-test.mjs           # 12
 node scripts/thought-test.mjs               # 8
-node scripts/schema-check.mjs               # 9
-node scripts/build-portable.mjs --verify-only  # ENTRIES=29 VERSION=0.5.6
+node scripts/schema-check.mjs               # 11
+node scripts/output-check.mjs                  # 11/11 tools（79 checks）
+node scripts/wait-progress-test.mjs            # PASS
+node scripts/tool-scope-test.mjs               # PASS
+node scripts/ui-gate.mjs                       # 10 pass / 1 known
+node scripts/build-portable.mjs --verify-only  # ENTRIES=36 VERSION=0.6.1
 ```
 
-打包：`node scripts/build-portable.mjs` → `dist/dsh-agy-bridge-0.5.6.zip`（29 条目，含 LICENSE / `lib/uia-driver.ps1` / CHANGELOG）。
+打包：`node scripts/build-portable.mjs` → `dist/pordlm-dsh-antigravity-bridge-0.6.1.zip`（36 条目，含 LICENSE / `lib/uia-driver.ps1` / CHANGELOG）。
 
 ---
 
@@ -197,8 +204,19 @@ node scripts/build-portable.mjs --verify-only  # ENTRIES=29 VERSION=0.5.6
 | job 卡 `acceptance_unknown` 且占锁 | 上一轮受理未确认 | 0.5.4 起桌面 job、0.5.7 起 ACP `acceptance_unknown` job 均可通过 `antigravity_cancel` 解除桥侧占用（`desktop_released_by_user` / `acp_released_by_user`） |
 | 面板模型目录消失/报错 | 探测失败 | 重试「刷新模型目录」；解析失败会保留上次列表 |
 | 桌面发送一直 `desktop_target_unverified` | 窗口重建/URI 带 query 差异 | 重新 `pin`；确认会话页与侧栏 URI 归一后一致 |
-| `state.json.log` 过大 | 未轮转 | 停插件后改名/删除旧日志 |
+| `state.json.log` 过大 | 0.6.1 前未轮转；轮转只按大小、不按时间 | 0.6.1 起默认 10 MiB 轮转、保留 3 个（`logMaxBytes`/`logKeep` 可调，`logMaxBytes: 0` 关闭）；老实例升级后仍建议先截断一次历史大文件 |
 | 唤醒/派发被打断（`502` / `ACP session/new: Internal error` / `unexpected end of JSON input`） | 上游网关、唤醒层截断或并发共用同一 `--gemini-dir` | 核对 `lastInterrupt` / `wakeFailureCount` 后由外层显式重试；多成员并发时先排查是否共用 `--gemini-dir` |
+| `ACP session/new: Internal error` 两人同时必现 | 两个宿主进程共用 agy 默认数据目录 | 0.6.0 起给每个实例配 `agyIsolation: 'per-instance'`（或各自的绝对 `agyDataDir`）；`antigravity_config` 的 `isolation.agyDataDir` 可确认实际目录 |
+| `session/resume` 报 `-32002` 或「not found / not accessible」 | 会话在 agy 侧已不可达：换了 `agyDataDir`/`agyDataLabel`、清了 `agy-data` 目录，或用旧数据目录的账本去 resume | acp 层把 -32002 + `session not found`/`not accessible` 归为 `unknown_session`（`restoreError`），插件只能新建会话重跑；切换数据目录后 `native-sessions.json` 里的旧账本不可恢复 |
+| `antigravity_run` 报 `AGY_HEADLESS_EXIT_NONZERO` / `BAD_OUTPUT` | `agy --print` 非零退出、没有 `result(subtype=success)`，或 stream-json 被截断 | 看 `stderrTail`/`events`；先用 `--dry-run` 核对 argv 与提示通道（位置参数 vs stdin），不要拿半截输出当结果 |
+| `antigravity_run` 报 `AGY_HEADLESS_TIMEOUT` | 超过 `--print-timeout`（默认 300s，+5s 宽限后强杀） | 调大 `timeout_sec`（≤1800s）；进程已终止，重试前先确认对端是否已开始执行 |
+| `AGY_CONCURRENCY_LIMIT` | 达到 `agyMaxConcurrentPrompts` 上限 | 本请求未派发，可安全重试；需真正并行时调大上限或分实例部署 |
+| 面板出现「待审权限」卡片 | 配置了 `permissionPolicy: 'ask'`，agy 发出 `session/request_permission` | 由人类在面板点「允许一次 / 拒绝」；模型只能用 `antigravity_permission`（`action=list`）查看，不能批准。无决策 `permissionTimeoutMs`（默认 120s）后按拒绝处理并写 `permission-audit.jsonl` |
+| `permission_not_pending` / `not_owner` | 权限请求已超时/已处理，或不属于当前 DSH 会话 | 重新打开面板确认；跨会话绝不能代答 |
+| `AGY_MCP_CONFIG_INVALID: …` | `mcpServers`/`mcpScope` 配置非法（名字、绝对路径、env 白名单、参数上限） | 按报错字段路径改 `cordis.patch.yml`；报错只给变量名，不回显 env 值；`mcpServers` 属 user-only 配置，模型/面板都改不了 |
+| MCP server 起不来 / `session/new` 失败 | 注入的 `command` 不存在或 `args` 指向的脚本路径错 | 用 `antigravity_config` 的 `mcp` 输出核对 name/command/argsCount；agy 侧错误原样保留，命令里不要放相对路径 |
+| 同仓 MCP server 返回 `tool_disabled` / `scope_required` / `not_owner` | 默认 fail-closed：job 明细工具需 `DSH_AGY_BRIDGE_MCP_TOOLS` 白名单 + `DSH_AGY_BRIDGE_MCP_SCOPE`，且 job 必须属于该 scope | 显式配置白名单与 scope；聚合工具 `bridge_status`/`bridge_relay_brief` 始终可用 |
+| `bridge_status` 返回 `state_unavailable` | state 文件缺失/损坏，或 `DSH_AGY_BRIDGE_STATE` 指向错 | 核对 `DSH_AGY_BRIDGE_STATE`（默认 `$DSH_HOME/antigravity-bridge/state.json`）；server 只读、不会创建状态文件 |
 
 > **关于唤醒/派发被打断（如 `unexpected end of JSON input` / `502` / `ACP session/new: Internal error`）**：
 > 若打断发生在派发返回前，插件侧只会在上层 job 中留下一次可观测的失败记录（含 `lastInterrupt` 与内存可读/尽力落盘的 `wakeFailureCount`）。**在派发 / `session/prompt` 层，失败是一次性的、可观测的、不会自愈**（仅唤醒投递在 owner 暂未就绪时保留既有 `pending` 轮询，不代表派发自愈或已恢复），需要外层（成员唤醒、队长或用户）核对后显式重试或先排查上游（多成员并发时优先排查是否共用同一个 `--gemini-dir`）。插件刻意绝不自动重发 `session/prompt`，因为在传输或进程中断后无法证明对端 agent 没有执行该轮请求，这是不可突破的安全边界。另：`antigravity_cancel` 仅释放 Bridge 侧 `state.locks`（`state.json`），与原生 provider 账本（`native-sessions.json`，遇 `inFlight` 仍报 `AGY_ACP_RESET_BUSY`）相互独立。
@@ -207,7 +225,8 @@ node scripts/build-portable.mjs --verify-only  # ENTRIES=29 VERSION=0.5.6
 
 ## 12. 版本与索引
 
-- 当前版本 **0.5.6**（已发布）：tag `v0.5.6`、Release 链接 https://github.com/pordlm/dsh-agy-bridge/releases/tag/v0.5.6 ，便携包 `dsh-agy-bridge-0.5.6.zip`（29 条目）。
+- 当前版本 **0.6.1**：包名 `@pordlm/dsh-antigravity-bridge`，便携包 `pordlm-dsh-antigravity-bridge-0.6.1.zip`（36 条目）；0.6.1 的日志轮转 / 死代码清理 / 包名改动**只在仓库内**，未 commit、未发布 npm、未新建 GitHub Release。
+- 上个已发布版本 **0.5.7**：tag `v0.5.7`、Release 链接 https://github.com/pordlm/dsh-agy-bridge/releases/tag/v0.5.7 ，便携包 `dsh-agy-bridge-0.5.7.zip`。
 - 上一个发布 **v0.5.5**：commit `47b71ae`、tag 对象 `2c33a07`、Release 链接 https://github.com/pordlm/dsh-agy-bridge/releases/tag/v0.5.5 。
 - 上一个发布 **v0.5.4**：commit `761db7a`、tag 对象 `a24ad09`、`dsh-agy-bridge-0.5.4.zip`（255,692 B，SHA256 `9b9b4bf996ac72586551579d8be9110960ecfab6f0310bdae49759c0fb1a5ab0`）。
 
@@ -220,5 +239,5 @@ node scripts/build-portable.mjs --verify-only  # ENTRIES=29 VERSION=0.5.6
 | `lib/model-catalog.js` | 模型目录探测与缓存 |
 | `lib/desktop.js` / `lib/desktop-attribution.js` / `lib/uia-driver.ps1` | 桌面通道与归属 |
 | `lib/web-remote.js` / `client/panel.js` | 面板与只读 RPC |
-| `scripts/*-test.mjs` | 十条门禁 |
+| `scripts/*-test.mjs` | 十六条门禁 |
 | `scripts/build-portable.mjs` | 便携包白名单打包/校验 |

@@ -8,7 +8,7 @@
  *    paths and the ACP mock receives the exact synthetic bytes;
  *  - invalid/cross-session receipts fail before any prompt.
  *
- * Run: node --test antigravity-bridge/plugin/dsh-agy-bridge/scripts/ui-model-integration.test.mjs
+ * Run: node --test scripts/ui-model-integration.test.mjs（在插件根目录执行）
  */
 
 import assert from 'node:assert/strict'
@@ -804,7 +804,7 @@ test('preset helper installs the tool-scope row instead of inheriting global too
   const toolScope = await import('../preset/tool-scope.js')
   const definition = presetDefinition()
   assert.equal(definition.id, 'antigravity-acp-text')
-  assert.deepEqual(definition.plugins, [{ name: 'dsh-agy-bridge/preset/tool-scope' }])
+  assert.deepEqual(definition.plugins, [{ name: '@pordlm/dsh-antigravity-bridge/preset/tool-scope' }])
 
   const restrictions = []
   const ctx = {
@@ -843,7 +843,7 @@ test('client bundle registers its panel, upload-capable remote, and file uploade
   }
   runInNewContext(source, { window, console, setTimeout, clearTimeout })
   assert.ok(loaded, 'bundle must call __ModuleLoader__.load')
-  assert.equal(loaded.id, 'dsh-agy-bridge')
+  assert.equal(loaded.id, '@pordlm/dsh-antigravity-bridge')
   const ctx = {
     effect(fn) {
       const dispose = fn()
@@ -872,7 +872,7 @@ test('client bundle registers its panel, upload-capable remote, and file uploade
   assert.equal(injections[0].slot, 'conversation.composer.dock')
   assert.equal(typeof injections[0].register, 'function')
   assert.equal(mounts.length, 1)
-  assert.equal(mounts[0].package, 'dsh-agy-bridge')
+  assert.equal(mounts[0].package, '@pordlm/dsh-antigravity-bridge')
   const dispatch = mounts[0].descriptors.find((entry) => entry.method === 'dispatch')
   const request = dispatch.parameters.find((entry) => entry.name === 'request')
   assert.equal(request.codec.jsonSchema.properties.attachments.items.type, 'string')

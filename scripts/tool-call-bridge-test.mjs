@@ -2066,10 +2066,23 @@ test('T62: consecutive rebaselines exceeding MAX_CONSECUTIVE_REBASELINES reject 
   assert.equal(transport.prompts.length, 4, 'limit exceeded must not dispatch prompt')
 })
 
+test('0.6.0 MCP injection never reaches the native model route', async () => {
+  // The task bridge injects configured mcpServers into session/new|resume|load.
+  // The native model adapter is deliberately excluded (documented in DETAIL),
+  // so a configured bridge must not silently change model-route behaviour.
+  const config = defaultConfig({ agyExecutable: process.execPath, agyArgs: ['acp'], cwd: process.cwd() })
+  assert.deepEqual(config.mcpServers, [])
+  assert.equal(config.mcpScope, '')
+  const adapterSource = readFileSync(new URL('../lib/model-adapter.js', import.meta.url), 'utf8')
+  assert.equal((adapterSource.match(/mcpServers: \[\]/g) ?? []).length, 2, 'model route keeps the empty array')
+  const catalogSource = readFileSync(new URL('../lib/model-catalog.js', import.meta.url), 'utf8')
+  assert.equal((catalogSource.match(/mcpServers: \[\]/g) ?? []).length, 1, 'catalog probe keeps the empty array')
+})
+
 let summaryPrinted = false
 process.on('exit', (code) => {
   if (!summaryPrinted && code === 0) {
     summaryPrinted = true
-    console.log('tool-call-bridge-test: 63/63 passed')
+    console.log('tool-call-bridge-test: 64/64 passed')
   }
 })

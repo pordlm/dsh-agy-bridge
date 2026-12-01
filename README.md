@@ -1,10 +1,12 @@
-# dsh-agy-bridge
+# Antigravity Bridge（`@pordlm/dsh-antigravity-bridge`）
 
 Connects DeepSeek Harness to the local Antigravity CLI through the official `agy acp` channel (with an opt-in Windows UIA desktop fallback).
 
+> **插件市场展示名**：Antigravity Bridge。包名自 0.6.1 起为 `@pordlm/dsh-antigravity-bridge`（0.6.0 及更早为 `dsh-agy-bridge`）；市场条目、安装源与命名决策见 [docs/MARKETPLACE.md](docs/MARKETPLACE.md)，上线改名的步骤与 profile 同步清单见 [docs/RENAME-MIGRATION.md](docs/RENAME-MIGRATION.md)。
+
 ## 1. 项目定位与安全边界
 
-`dsh-agy-bridge` 是一个 DeepSeek Harness（DSH）插件，用于将本机已安装的 Antigravity CLI 官方 `agy acp` 通道接入 DSH，并提供显式 opt-in 的 Windows 桌面备用通道。
+`@pordlm/dsh-antigravity-bridge` 是一个 DeepSeek Harness（DSH）插件，用于将本机已安装的 Antigravity CLI 官方 `agy acp` 通道接入 DSH，并提供显式 opt-in 的 Windows 桌面备用通道。
 
 安全与集成边界：
 
@@ -17,7 +19,7 @@ Connects DeepSeek Harness to the local Antigravity CLI through the official `agy
 
 本插件提供三条面向不同使用方式的入口：
 
-1. **任务工具（持久 job）**：通过 9 个 `antigravity_*` 工具向本机 ACP 子进程（或显式选择的桌面备用通道）派发任务，以持久 job 形式追踪状态、等待回复、读取结果或取消执行。
+1. **任务工具（持久 job）**：通过 11 个 `antigravity_*` 工具向本机 ACP 子进程（或显式选择的桌面备用通道）派发任务，以持久 job 形式追踪状态、等待回复、读取结果或取消执行；`antigravity_run` 另提供不落 job 的一次性 headless 执行。
 2. **Web 面板（侧栏）**：挂载在 DSH Web 侧栏，与任务工具共用同一套 job、owner、附件校验、取消与自动唤醒实现。
 3. **原生 Gemini provider**：向 DSH 模型选择器注册原生 provider，直接使用 `agy acp` 的纯文本多轮能力；其会话状态与任务工具的 job 分开管理。
 
@@ -29,6 +31,7 @@ Connects DeepSeek Harness to the local Antigravity CLI through the official `agy
 2. **成员会话的承重工具默认硬拒**：对于成员会话中包含的承重工具——`claim_task`、`update_task`、`send_message`、`create_task`、`reassign_task` 以及 `agent_teams_*`、`team_task_*` 前缀工具——默认直接硬拒（抛出 `AGY_ACP_UNSUPPORTED_TOOLS`）并给出切换预设或改用任务工具的指引。
    - 仅当显式开启 `acpToolBridge: true` 时，才对 `claim_task` 与 `update_task` 两个调用做桥接翻译，其余工具不向模型渲染。
    - 仅当显式配置 `acpPermissionPolicy: 'allow_once'` 时，才会自动批准 ACP 发出的权限请求；默认 `'reject'` 会拒绝权限请求。
+   - `permissionPolicy: 'ask'`（0.6.0，opt-in）把权限请求转成人工待审：请求进入该 job 的待审队列，模型只能通过只读的 `antigravity_permission`（`action="list"`）查看，批准/拒绝只能由人类在面板点击。120 秒内无决策（`permissionTimeoutMs`，`0` 关闭定时器）按拒绝处理，`decidedBy='timeout'`；`permissionPolicy` 保持 `'reject'`/`'allow_once'` 时行为与 0.5.7 完全一致。
 
 ## 3. 安装与启用
 
@@ -45,7 +48,7 @@ Connects DeepSeek Harness to the local Antigravity CLI through the official `agy
 ```yaml
 - insert:
     - id: antigravity-bridge
-      name: 'dsh-agy-bridge'
+      name: '@pordlm/dsh-antigravity-bridge'
       config:
         agyExecutable: 'agy'
         agyArgs:
@@ -61,6 +64,7 @@ Connects DeepSeek Harness to the local Antigravity CLI through the official `agy
         maxAttachmentBytes: 10485760
         maxTotalAttachmentBytes: 20971520
         permissionPolicy: 'reject'
+        permissionTimeoutMs: 120000
         stateFile: ''
         modelProvider: true
         model: ''
@@ -71,19 +75,78 @@ Connects DeepSeek Harness to the local Antigravity CLI through the official `agy
         inlineThought: true
         nativeActivityEnabled: true
         thoughtSummary: true
+        agyIsolation: 'inherit'
+        agyDataDir: ''
+        agyDataLabel: ''
+        agyProcessPerSession: false
+        agyMaxConcurrentPrompts: 0
+        agyDataGcRetain: 0
+        headlessEnabled: true
+        headlessTimeoutSec: 300
+        headlessMaxConcurrent: 2
+        agyPrintExecutable: ''
+        agyPrintArgs: []
+        agyPrintDataDir: ''
+        mcpServers: []
+        mcpScope: ''
         desktop:
           enabled: false
           target: null
     - id: antigravity-bridge-preset
-      name: 'dsh-agy-bridge/preset'
+      name: '@pordlm/dsh-antigravity-bridge/preset'
       config: {}
 ```
 
 `desktop.enabled` 默认为 `false`（opt-in）。部署时如需允许桌面备用通道，可在 `cordis.patch.yml` 设为 `enabled: true`、`target: null`（再通过运行期 pin 固定目标窗口）。
 
-## 4. 工具清单（9 个）
+### 并发隔离（0.6.0，opt-in，默认与 0.5.7 完全一致）
 
-插件向 DSH 注册以下 9 个工具：
+同一台机器上多个 DSH 宿主 / 多个成员同时用 `agy` 时，`agy` 默认数据目录是**共享**的：两个进程同时 `session/new` 会撞上同一份会话状态，表现为 `Internal error`（0.5.7 无法自愈，只能人工重试或串行）。0.6.0 提供可选的**目录隔离**（layer B，每实例一份数据目录）与可选的**按会话起进程**（layer A，`--process-per-session`）：
+
+| 配置键 | 默认 | 说明 |
+| --- | --- | --- |
+| `agyIsolation` | `'inherit'` | 仅接受 `'inherit' \| 'per-instance'`；其它值启动即报配置错误。 |
+| `agyDataDir` | `''` | 显式数据目录（绝对路径），优先级高于 `per-instance`；不可创建时启动失败并给出 `AGY_ISOLATION_DIR_UNAVAILABLE`。自动 `per-instance` 目录创建失败同样抛该错误（fail-closed，不降级）。 |
+| `agyDataLabel` | `''` | 目录名标签，必须匹配 `^[a-z0-9-]{0,24}$`，便于在 `agy-data/` 下区分宿主/成员。 |
+| `agyProcessPerSession` | `false` | 打开后追加 `--process-per-session`，只隔离**同一进程内**多会话的状态，**不**放宽同一会话的串行约束。 |
+| `agyMaxConcurrentPrompts` | `0`（不限） | 全局 ACP 并发上限；超出直接拒绝（`AGY_CONCURRENCY_LIMIT`），不排队、不自动重发。 |
+| `agyDataGcRetain` | `0`（不清理） | 保留最近 N 个受管目录；只清理本插件创建、且超过 7 天未改动的目录。 |
+| `logMaxBytes` | `10485760`（10 MiB） | `<stateFile>.log` 大小阈值，超过后在写入前轮转；`0` 关闭轮转（0.6.1）。 |
+| `logKeep` | `3` | 最多保留几个滚动日志（`.log.1`…`.log.N`，0..9）；`0` = 只截断不保留（0.6.1）。 |
+
+目录布局：`<state.json 所在目录>/agy-data/<label|v1>-<sha256(状态目录) 前 12 位>/`，同一状态目录重启复用同一 key，不同宿主/不同 `stateFile` 互不冲突；目录内 `.bridge-agy-data.json` 是受管标记，GC 只碰带标记的目录，绝不删用户自建目录或显式指定的 `agyDataDir`。默认部署（`DSH_HOME=D:\dsh-home`）生成 `D:\dsh-home\antigravity-bridge\agy-data\…`，不会写进 C 盘用户目录。
+
+```yaml
+agyIsolation: 'per-instance'
+agyDataLabel: 'host-a'
+agyProcessPerSession: false
+agyMaxConcurrentPrompts: 0
+agyDataGcRetain: 4
+```
+
+`antigravity_config` 的输出新增 `isolation` 对象（`mode` / `agyDataDir` / `fingerprint` / `processPerSession` / `maxConcurrentPrompts` / `managedDirCount` / `gcRetain` / `lastGc`），可直接确认当前实例实际使用了哪个目录；启动日志会打印 `agy-isolation mode=… dir=… fingerprint=… processPerSession=… argv=…`，每个 job 派发另有一行 `agy-isolation event=dispatch job=… mode=… key=…`，可据此在日志里区分 layer A 与 layer B。
+
+### Headless 配置（0.6.0）
+
+| 配置键 | 默认 | 说明 |
+| --- | --- | --- |
+| `headlessEnabled` | `true` | 关闭后 `antigravity_run` 直接返回 `AGY_HEADLESS_DISABLED`，不 spawn。 |
+| `headlessTimeoutSec` | `300` | 默认 `--print-timeout`（秒），下限 1、上限 1800；单次调用可用 `timeout_sec` 覆盖。 |
+| `headlessMaxConcurrent` | `2` | 同时进行的 headless 子进程上限；超出直接拒绝（`AGY_CONCURRENCY_LIMIT`，`details.scope='headless'`）。 |
+| `agyPrintExecutable` | `''`（跟随 `agyExecutable`） | 覆盖 headless 用的可执行文件，便于测试/多版本。 |
+| `agyPrintArgs` | `[]` | 追加到 headless argv **最前面**的固定参数；不得含 `--gemini-dir` / `--app-data-dir` / `--process-per-session` / `--worker` / `--dangerously-skip-permissions`。 |
+| `agyPrintDataDir` | `''`（工具专用默认目录） | `--print` 运行时的数据目录；显式设置时会在 spawn 前预检可写性。 |
+
+### MCP 配置（0.6.0）
+
+| 配置键 | 默认 | 说明 |
+| --- | --- | --- |
+| `mcpServers` | `[]` | 透传给 agy 的 stdio MCP server 列表（`session/new`/`resume`/`load` 同源），元素形状见 §4.3；非法配置在解析期报 `AGY_MCP_CONFIG_INVALID`。 |
+| `mcpScope` | `''` | 同仓 stdio MCP server 的 owner 过滤（`^[a-zA-Z0-9._-]{1,64}$`）；空 = 只给聚合工具，job 明细工具需要它 + 显式白名单。 |
+
+## 4. 工具清单（11 个）
+
+插件向 DSH 注册以下 11 个工具：
 
 | 工具名 | 作用 |
 | --- | --- |
@@ -91,11 +154,75 @@ Connects DeepSeek Harness to the local Antigravity CLI through the official `agy
 | `antigravity_wait` | 按 job ID 阻塞等待最终回复；等待超时不会丢失状态或消费回复，后续仍可读取或继续等待。 |
 | `antigravity_read` | 非阻塞读取指定 job 的当前状态、权限记录与已缓存的最终回复。 |
 | `antigravity_list` | 列出当前 DSH 会话归属的 bridge job 元数据，不暴露其他会话记录。 |
+| `antigravity_permission` | **只读**查看当前会话的待审权限请求与最近决策（`action="list"`）。它不提供 approve/reject/allow_always：批准与拒绝只能由人类在面板上点击完成。 |
+| `antigravity_run` | Headless 一次性执行：直接跑 `agy --print --output-format stream-json` 并返回最终文本/用量，不建 job、不写 state、不唤醒成员；只认 `result(subtype=success)` 为成功，`--dry-run` 只打印脱敏后的 argv 与 stdin 预览。 |
 | `antigravity_cancel` | 校验 job owner 后向在途 ACP 请求发送取消指令；对于已无活动观察的 `acceptance_unknown`/`accepted`/`prompting` 桌面 job，可解除桥侧窗口锁（`desktop_released_by_user`）。 |
 | `antigravity_config` | 查询 ACP 可用的模型、推理强度选项与能力信息，不发送 prompt。 |
 | `antigravity_relay_brief` | 面向中继角色的静态口径查询（`role=implement` 或 `role=review`），不创建 job、不发起任何网络或子进程请求。 |
 | `antigravity_reset_session` | 重置调用方当前 DSH 会话的原生 ACP 绑定并写重基线墓碑，下一轮以末尾用户输入重建 ACP 会话；不删用户会话、不重启 `agy`、不动 job 列表；只清调用方自身 `session.id`；会话活跃或 `inFlight` 时拒绝（`AGY_ACP_RESET_BUSY`，本轮不可重发同一 prompt）。 |
 | `antigravity_desktop_pin` | 支持 `action=pin\|clear\|status`；只读 UIA 探测（不抢焦点、不点控件，`status` 不写盘）；`config.desktop.enabled=false` 时也可用，但桌面派发仍需 opt-in。 |
+
+### 4.0 诊断日志轮转（0.6.1）
+
+`<stateFile>.log` 的 trace 行现在按大小轮转：`logMaxBytes`（默认 `10485760` = 10 MiB，`0` 关闭轮转）超过阈值时在**写入前**把当前文件滚成 `.log.1`、`.log.2` …，最多保留 `logKeep` 个（默认 `3`，范围 0..9；`0` 表示不保留、直接截断当前文件）。轮转失败（文件被占用、权限不足）只写一次 stderr 并继续追加到当前文件，**不会影响派发/唤醒主流程**；`trace()` 自身的任何 IO 异常同样只告警一次。日志仍只含时间戳与阶段/错误码行，不写回复正文与文件内容。轮转按「先 rename 再 append」实现；**多个 DSH 实例共享同一 state 目录并同时轮转时属 best-effort**（可能互相 ENOENT、丢一条已滚动旧日志），不会抛错、不影响派发/唤醒。
+
+### 4.1 权限卡片（`permissionPolicy: 'ask'`，0.6.0 opt-in）
+
+- **生命周期**：`session/request_permission` 到达 → 生成 `permissionId` 并挂到该 job 的待审队列（同一 job 同时只有一个 pending，重复请求直接 `busy_pending`）→ 人类在面板点击「允许一次 / 拒绝」→ 结果回写 ACP（`selected` 或 `cancelled`）并记录最近决策。payload 含 `title` / `toolCallId` / `kind` / `options` / `requestedAt` / `expiresAt`。
+- **默认拒绝与审计**：无决策时 `permissionTimeoutMs`（默认 `120000`，`0` = 不限时）到期自动按拒绝处理，`decidedBy='timeout'`；每次决策写入 `<stateDir>/permission-audit.jsonl`（超 5 MB 轮转），并在 job 的 `lastPermission` 留痕（谁、何时、结果、optionId）。
+- **授权边界**：模型侧只有只读的 `antigravity_permission`（`action="list"`），不提供 approve/reject/allow_always；面板 RPC `permissionRespond` 只接受 owner 会话的人工入口，跨 owner 一律 `not_owner`。`permissionPolicy` 为 `'reject'`/`'allow_once'` 时不会产生任何卡片，行为与 0.5.7 一致。
+- **重载与取消**：插件重载/退出时所有 pending 置为 `cancelled`（`decidedBy='restart'`/`'shutdown'`），不静默丢弃；取消 job 会立即清掉该 job 的待审请求。
+- **前端改动必须重新生成 bundle**：权限卡片在 `client/panel.js` / `client/locale.js`，改完要跑 `node scripts/build-client.mjs`，否则 `node scripts/build-client.mjs --check` 会在门禁里报漂移。
+
+### 4.2 Headless 一次性执行（`antigravity_run`，0.6.0）
+
+- **命令形状**：`agy` 顶层命令固定带 `--print`（短消息写成参数 `--print=<文本>`，长消息或含换行/引号时改成 `--print=` + `--input-format stream-json`，stdin 只写一行 user frame 后立即 EOF）与 `--output-format stream-json`；两者不混用。超时以带单位的形式透传 `--print-timeout <n>s`（默认 300s，上限 1800s），工具超时始终大于它，进程在宽限 5s 后强杀。
+- **永不透传 acp 专属开关**：`--gemini-dir` / `--app-data-dir` / `--process-per-session` / `--worker` / `--dangerously-skip-permissions` 一律不进入 headless 命令（agy 1.5.14 只把前三个放在 `acp` 子命令上；配置 `agyPrintArgs` 里出现它们会在启动时直接报错）。
+- **结束判定**：只有 `result` 事件的 `subtype === 'success'` 才算成功；其余一律 failed（不看 `proc.exited`/`is_error`）。流式 JSON 的分片、单行 ≥ 8 MB、EOF 半行截断、非 JSON 行都有明确的成功/失败与错误码（见 §9）。成功时 `ok=true` 同时给出 `result`、`usage`、`sessionId`、`events` 摘要。
+- **无副作用**：不建 job、不写 `state.json`/`native-sessions.json`、不唤醒成员、不重试（可能已交付的请求绝不自动重发）。子进程环境丢弃所有 `DSH_*` 与凭据类变量（`*KEY*`/`*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*CREDENTIAL*`/`*AUTH*`）。
+- **数据目录与续写**：默认不碰真实 `~/.gemini/antigravity-cli`；配置了 `agyPrintDataDir`（或走 `--dry-run` 之外的 `allow_resume`）时使用工具专用目录，`allow_resume: true` + `conversation_id` 才把会话数据复制到临时 HOME 并透传 `--conversation <id>`；数据目录不可写会在 spawn 前返回 `AGY_HEADLESS_DATA_DIR_UNAVAILABLE`。并发上限 `headlessMaxConcurrent`（默认 2）超出时返回 `AGY_CONCURRENCY_LIMIT`（`details.scope='headless'`），不排队。
+- **dry-run**：`--dry-run`（参数 `dry_run: true`）只打印脱敏后的 argv 与截断的 stdin 预览，不 spawn。
+
+### 4.3 MCP 双向桥 MVP（0.6.0，默认关闭）
+
+**方向 1 · 注入（bridge → agy）**：`session/new`、`session/resume`、`session/load` 原先把 `mcpServers` 写死为 `[]`，现在改为「配置注入」——三处同一来源，逐字透传 ACP v1 的 stdio 形状。
+
+server 单独使用说明（启动、客户端配置、白名单全量替换、scope 语义、已知限制）见 [docs/MCP-SERVER.md](docs/MCP-SERVER.md)。
+
+```yaml
+antigravity-bridge:
+  mcpServers: []       # 默认空数组 = 与 0.5.7 逐字节一致
+  mcpScope: ""         # 只读 server 的 owner 过滤；空 = 只给聚合
+```
+
+```yaml
+mcpServers:
+  - name: bridge-status                                         # ^[a-zA-Z0-9._-]{1,64}$，唯一
+    command: C:/Program Files/nodejs/node.exe                   # 必须绝对路径
+    args: ["D:/lnu-seat/antigravity-bridge/plugin/dsh-antigravity-bridge/lib/mcp-server.mjs"]
+    env:
+      - name: DSH_AGY_BRIDGE_STATE
+        value: "${DSH_HOME}/antigravity-bridge/state.json"      # 支持 ${VAR}/$VAR 引用宿主变量
+```
+
+- **校验严格**：`name` 唯一且匹配模式；`command` 必须绝对路径；`args` ≤ 32 个字符串；`env` 只允许 `DSH_AGY_BRIDGE_*`（≤ 16 项，值 ≤ 4096 字符），`PATH`/`NODE_OPTIONS`/`NODE_PATH`/`LD_PRELOAD`/`DYLD_*`/`GEMINI*`/`GOOGLE*`/其它 `DSH_*` 一律拒绝；可选 `cwd` 也必须是绝对路径。任何非法都在**配置解析期**以 `AGY_MCP_CONFIG_INVALID: …` 失败，报错只给字段路径与变量名，**从不回显 env 值**。
+- **信任边界**：`mcpServers` 只能由部署者写在 `cordis.patch.yml`；面板与 agent 工具都改不了它。配置一个 MCP server 等于授权它执行任意代码——这正是 `user-actions.md:11` 的 user-only 授权动作，模型不能自配。
+- **运行期失败**：MCP server 起不来时 `session/new` 的错误按 agy 原样抛出（错误码用 agy 的），消息附 `mcpServers` 的 name 列表（不含 env 值）；`AGY_MCP_CONFIG_INVALID` 只用于配置解析阶段。
+- **模型路由不注入**：原生 model adapter / model-catalog 仍用空数组（`mcpServers: []`，有门禁断言），所以配置 MCP 不会改变模型路由行为。
+
+**方向 2 · 同仓只读 stdio server**：`node lib/mcp-server.mjs`（`package.json` 里也有 `pnpm run mcp-server`）。JSON-RPC 2.0、一行一条 JSON、stdout 只写协议消息。
+
+| 工具 | 输入 | 语义 |
+| --- | --- | --- |
+| `bridge_status` | `{}` | 只读聚合：`version`、job 计数（total/pending/byStatus）、`isolation.mode`、`permission.{policy,pending}`、`machineId` 前 8 位 |
+| `bridge_list_jobs` | `{limit?, status?}` | 只读列表（≤ 50），只返回 `ownerAgentId === mcpScope` 的 job；未配 scope → `scope_required` |
+| `bridge_read_job` | `{jobId, includeReply?}` | 只读单条；跨 scope → `not_owner`；`reply` 默认不返回 |
+| `bridge_relay_brief` | `{role:'implement'\|'review'}` | 纯静态口径文本 |
+
+- **fail-closed 白名单**：默认只启用 `bridge_status,bridge_relay_brief`；job 明细工具必须由部署者显式放进 `DSH_AGY_BRIDGE_MCP_TOOLS` 白名单，且要配 `mcpScope` 才会返回数据，否则 `tool_disabled` / `scope_required`。`tools/list` 只列已启用的工具。
+- **只读、无 DSH 团队语义**：不写 `state.json`、不建 job、不派发/取消、不暴露 `send_message`/`claim_task`/`update_task` 一类工具；不遍历用户目录，只读一个 state 文件（mtime 1s 缓存）。
+- **协议细节**：`initialize` 不盲目回显版本（客户端版本 ∈ `{2024-11-05, 2025-06-18}` 才回该版本，否则回 `2025-06-18`）；`notifications/*` 不应答；未知方法 `-32601`、参数非法 `-32602`、内部错误 `-32603`；单条消息 > 1 MB 或批量数组 → `-32600`；stdin EOF 正常退出 0，SIGTERM 立即退出；`state.json` 缺失/损坏时 `bridge_status` 回 `{ok:false, code:'state_unavailable'}` 而不是崩溃。
+- **不在 MVP 内**：HTTP/SSE transport、写操作、团队工具面（需要 DSH 侧协议）、把 MCP server 当 DSH 工具注册。
 
 ## 5. 桌面备用通道 v1
 
@@ -149,7 +276,18 @@ Connects DeepSeek Harness to the local Antigravity CLI through the official `agy
 | `AGY_ACP_HISTORY_REPLAYED` / `AGY_ACP_HISTORY_MULTI_ASSISTANT` / `AGY_ACP_HISTORY_TOOL_ORDER` / `AGY_ACP_HISTORY_HASH_MISMATCH` / `AGY_ACP_HISTORY_SHAPE` | 五类多轮历史失配（真重放、多 assistant、工具顺序、hash 失配、形状不符）；清洁态零 prompt 硬拒。 | 勿重放或篡改历史；必要时调用 `antigravity_reset_session` 或新建会话。 |
 | `AGY_ACP_REBASELINE_LIMIT_EXCEEDED` | 连续重基线次数超过 `MAX_CONSECUTIVE_REBASELINES`（`3`）。 | 新建 DSH 会话。 |
 | `AGY_ACP_PERMISSION_REQUIRED` | ACP 发出权限请求但当前策略拒绝批准（默认 `'reject'`）。 | 评估风险后按需调整 `acpPermissionPolicy` 或改走其他方式。 |
+| `permission_not_pending` / `not_owner` | 权限卡片（`permissionPolicy: 'ask'`）相关：请求已被处理/超时，或该请求属于另一个 DSH 会话。 | 重新打开面板确认当前待审；跨会话一律拒绝代答，只能由请求所属会话的人类面板决定。 |
+| `AGY_CONCURRENCY_LIMIT` | 已到 `agyMaxConcurrentPrompts` 上限（默认 0 = 不限）。 | 本请求**未派发**、可安全重试；不要自动重发同一 prompt，等前者结束再发。 |
+| `AGY_ISOLATION_DIR_UNAVAILABLE` | 隔离数据目录无法创建/不可写：显式 `agyDataDir` 与自动 `per-instance` 目录**都**抛此错（fail-closed，不降级为 `inherit`）。 | 修正路径或权限；确实不需要隔离时显式改为 `agyIsolation: 'inherit'`。 |
 | `desktop_disabled` / `desktop_target_changed` / `desktop_target_unverified` / `desktop_target_ambiguous` / `desktop_permission_pending` / `desktop_driver_missing` / `desktop_released_by_user` | 桌面通道未启用、目标漂移（含 `driftField`）、校验未通过、多候选歧义、权限等待、缺驱动或已人工释放锁。 | 按提示启用配置、重新 `pin`、在桌面窗口处理权限或人工确认后重试。 |
+| `AGY_HEADLESS_DISABLED` | `headlessEnabled: false` 时调用 `antigravity_run`。 | 显式开启配置后再用，或改走 `antigravity_send`。 |
+| `AGY_HEADLESS_TIMEOUT` | `agy --print` 未在 `--print-timeout`（+5s 宽限）内结束，子进程被强杀。 | 缩短任务或调大 `timeout_sec`（≤1800s）；进程已终止，可安全重试，但先确认对端是否已开始执行。 |
+| `AGY_HEADLESS_EXIT_NONZERO` | 子进程非零退出且没有 `result(subtype=success)` 事件。 | 查看 `stderrTail` 与 `events`，修正参数或环境后重试。 |
+| `AGY_HEADLESS_BAD_OUTPUT` | 没有 success 结果、`result.subtype` 不是 success，或 stream-json 被截断/无法解析。 | 视为失败，不要用半截输出；必要时加 `--dry-run` 核对 argv。 |
+| `AGY_HEADLESS_OUTPUT_TOO_LARGE` | stream-json 单行 ≥ 8 MB。 | 缩小输出（限制 diff/日志），或改用 `antigravity_send` 分任务。 |
+| `AGY_HEADLESS_SPAWN_FAILED` / `AGY_HEADLESS_ABORTED` | 子进程无法启动 / 调用方中止。 | 检查 `agyPrintExecutable`；中止后不要自动重发。 |
+| `AGY_HEADLESS_DATA_DIR_UNAVAILABLE` | 数据目录（`agyPrintDataDir` 或临时 HOME）不可创建/不可写。 | 修正路径或权限；失败发生在 spawn 之前，未派发任何请求。 |
+| `AGY_HEADLESS_BAD_ARGS` | `allow_resume` 与 `conversation_id` 未成对出现，或 schema 内容非法/过大。 | 两者必须同时给；schema 上限 256 KB 且不得引用远程 `$ref`。 |
 
 ## 10. 已知限制
 
@@ -159,6 +297,10 @@ Connects DeepSeek Harness to the local Antigravity CLI through the official `agy
 4. **`ui-gate` 存在 1 条既有失败**：`scripts/ui-model-integration.test.mjs:872` 的 slot 断言存在 1 条既有失败，与插件功能无关。
 5. **成员会话开局失败无法自愈**：成员会话一旦在开局阶段失败，不会在原会话内自动恢复，需新建会话重新开始。
 6. **派发/session-prompt 层失败不自愈（安全边界）**：当上游网关、唤醒层或本地 `agy` 子进程在派发返回前被打断时，插件只在对应 job 中留下一次可观测的失败记录（`lastInterrupt` / 内存可读并尽力落盘的 `wakeFailureCount`），在派发 / `session/prompt` 层属于一次性失败、不会自愈（仅唤醒投递在 owner 暂未就绪时保留既有 `pending` 等待轮询，不代表已恢复），需由外层（调用方、队长或用户）核对状态后显式重试。插件绝不自动重发 `session/prompt`，因为中断后无法证明对端 agent 未执行该请求。另：`antigravity_cancel` 仅释放 Bridge 侧 `state.locks`（`state.json`），与原生 provider 账本（`native-sessions.json`）相互独立。
+7. **MCP 只覆盖 stdio + 只读聚合**：0.6.0 的 MCP 桥只有「配置注入」与同仓只读 server（`bridge_status` / `bridge_relay_brief`，job 明细需显式白名单 + `mcpScope`）；不支持 HTTP/SSE transport、写操作，也不把 MCP server 当 DSH 工具注册，更不提供任何 DSH 团队工具（`send_message`/`claim_task`/`update_task` 是故意不在的）。原生模型路由仍不注入 `mcpServers`。
+9. **暂不支持按日期轮转**：派发/隔离/GC 的 trace 行追加写入 `<stateFile>.log`（与 `state.json` 同目录）。0.6.1 起按大小轮转（`logMaxBytes` 默认 10 MiB、`logKeep` 默认 3，`logMaxBytes: 0` 可关闭），但**没有按天/按小时轮转**，也没有压缩：想按时间归档仍需人工处理。
+10. **切换 `agyDataDir` 后旧数据目录下的 native session 不可恢复**：`native-sessions.json` 里记录的是旧数据目录下的会话账本，换目录（或改 `agyDataLabel`）后这些会话在 agy 侧不可达；`session/resume` 失败错误码与消息可能不同于 `-32002`，需要按 §9 的 ACP 错误表核对后重建会话。
+8. **并发隔离只解决目录争用，不改变会话串行**：`agyIsolation` / `agyDataDir` 解决的是多宿主共用数据目录导致的 `session/new` 冲突；同一会话连续两条 prompt 仍然串行（第二条返回 `busy`），`agyProcessPerSession` 只是把同一进程内的会话状态分开，不会放宽该约束。`agyDataGcRetain` 的 GC 也只在没有在途 job、且未开启 `--process-per-session` 时运行。
 
 ## 11. 测试与验证
 
@@ -167,33 +309,50 @@ Connects DeepSeek Harness to the local Antigravity CLI through the official `agy
 在插件根目录执行：
 
 ```powershell
+node scripts/build-client.mjs --check
 node scripts/offline-test.mjs
+node scripts/headless-test.mjs
 node scripts/schema-check.mjs
+node scripts/output-check.mjs
+node scripts/machine-identity-test.mjs
 node scripts/tool-call-bridge-test.mjs
 node scripts/desktop-test.mjs
 node scripts/catalog-test.mjs
 node scripts/round2-test.mjs
 node scripts/thought-test.mjs
 node scripts/wake-member-test.mjs
+node scripts/wait-progress-test.mjs
+node scripts/tool-scope-test.mjs
 node scripts/ui-gate.mjs
+node scripts/build-portable.mjs --verify-only
 ```
+
+> `package.json` 里的 `npm run isolation-test` 是 `node scripts/offline-test.mjs` 的别名（历史上并发隔离用例曾计划独立成 `scripts/isolation-test.mjs`，最终并入 offline 套件；库里没有这个独立文件），保留别名是为了不打断既有入口。
+
+> **改前端必须重新生成 bundle。** `client/index.js` 是生成产物，不要手工编辑：它由 `client/locale.js` + `client/panel.js` + `lib/web-remote.js` 中的 Remote 描述符拼装而成。改完这些源码后运行 `node scripts/build-client.mjs` 重新生成；`node scripts/build-client.mjs --check` 只校验不写盘，bundle 与源不一致时以非零退出并打印漂移 hunk（行号 + 前后内容），可直接挂进门禁，避免再次出现「源码改了、产物没同步」的手工遗漏。
 
 各脚本职责与当前基线：
 
-- `scripts/offline-test.mjs`：262 例离线回归测试，覆盖协议交互、多轮语义、权限策略、附件校验、思考隔离与状态恢复。
-- `scripts/schema-check.mjs`：DSH 工具 JSON Schema 子集预检，校验全部 9 个已注册工具的参数与输出 schema。
-- `scripts/tool-call-bridge-test.mjs`：63 例工具桥专项测试，覆盖 `claim_task` 与 `update_task` 的翻译、拒绝对照与边界行为。
+- `scripts/build-client.mjs`：Web 客户端 bundle 生成器与漂移门禁。`node scripts/build-client.mjs` 生成 `client/index.js`，幂等（连续两次生成字节完全一致、只依赖 Node 内置与仓内模块）；`--check` 只比对不写盘，漂移时退出码 1 并给出 hunk 位置；`--print` 输出到 stdout；`--root <dir>` 可对另一份检出执行同一套校验。
+- `scripts/offline-test.mjs`：384 例离线回归测试（含 MCP 注入、同仓 server 协议与日志轮转用例），覆盖协议交互、多轮语义、权限策略与权限卡片、附件校验、思考隔离、状态恢复与并发隔离（默认值/非法值/目录布局/同会话串行/并发上限/GC，以及共享数据目录复现 `session/new` 冲突、`per-instance` 消除冲突的假 ACP 夹具）。
+- `scripts/headless-test.mjs`：53 例离线测试，用假 `agy --print` 覆盖 headless 的 argv 形状（`--print=` / stdin 二选一、`--print-timeout` 带单位、拒绝 acp 专属开关）、success/error/退出码判定、非 JSON 行、EOF 截断、8 MB 超长行、超时强杀、`--dry-run` 脱敏、不写 state、环境变量过滤、数据目录预检、`allow_resume` 复制与会话透传、并发上限与计数器释放。
+- `scripts/schema-check.mjs`：DSH 工具 JSON Schema 子集预检，校验全部 11 个已注册工具的参数与输出 schema。
+- `scripts/output-check.mjs`：用真实 `AntigravityBridgeService` 驱动 11 个工具的输出 schema 与渲染（含 headless dry-run 与权限只读面），断言每个工具都命中它自己的 outputSchema（11 个工具 / 79 项检查）。
+- `scripts/machine-identity-test.mjs`：机器身份（`machine.json`）落盘位置、回落目录与 `machineId` 稳定性的 11 个 `node:test` 用例。
+- `scripts/tool-call-bridge-test.mjs`：64 例工具桥专项测试（含「MCP 注入不进入原生模型路由」断言），覆盖 `claim_task` 与 `update_task` 的翻译、拒绝对照与边界行为。
 - `scripts/desktop-test.mjs`：61 例桌面备用通道离线测试，覆盖 ACP 默认路径、opt-in、`pin`/`discover`、键盘注入与读回、无 `busy` 归属交付及 `cancel` 解锁。
 - `scripts/catalog-test.mjs`：模型目录容错、只读 `refreshModels` 端点与面板刷新按钮专项测试。
 - `scripts/round2-test.mjs`：原生 Gemini provider 多轮装配、恢复分类、清理容错与纠偏行为回归测试。
 - `scripts/thought-test.mjs`：思考摘要收集、隔离与防泄漏专项测试。
 - `scripts/wake-member-test.mjs`：成员会话唤醒投递与隔离专项测试。
+- `scripts/wait-progress-test.mjs`：`antigravity_wait` 的 progress 模式（当前状态/已等待时长/最近活动条数夹取）专项测试。
+- `scripts/tool-scope-test.mjs`：preset 工具白名单（`tool-scope`）过滤与 `not_found`/`forbidden` 语义专项测试。
 - `scripts/ui-gate.mjs`：Web 客户端 bundle 挂载与集成测试门禁（10 pass / 1 既有 slot 断言）。
 - `scripts/mock-agy-acp.mjs`：离线测试使用的假 ACP 对端，模拟标准 ACP 响应、事件推送与异常场景。
 
 ## 12. 版本与变更
 
-当前版本：**`0.5.6`**。完整变更历史见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**`0.6.1`**。完整变更历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 13. License
 

@@ -56,6 +56,7 @@ export function createUnavailableBridge(reason = 'remote_unavailable') {
     status: reject,
     reply: reject,
     cancel: reject,
+    permissionRespond: reject,
     activity: reject,
     nativeActivity: reject,
     authStatus: reject,
@@ -186,6 +187,7 @@ export function createRemoteBridge(source, namespace = 'antigravityBridge') {
     status: (jobId, options) => invoke('status', [{ jobId }], options),
     reply: (jobId, options) => invoke('reply', [{ jobId }], options),
     cancel: (jobId, options) => invoke('cancel', [{ jobId }], options),
+    permissionRespond: (payload, options) => invoke('permissionRespond', [payload || {}], options),
     activity: (jobId, options) => invoke('activity', [{ jobId }], options),
     nativeActivity: (sessionId, options) => invoke('nativeActivity', [{ sessionId }], options),
     authStatus: (options) => invoke('authStatus', [], options),
@@ -276,6 +278,9 @@ export function createPanelController(options = {}) {
     intentRequest: null,
     jobId: null,
     view: null,
+    permissionBusy: false,
+    permissionError: null,
+    decidedPermission: null,
     replyText: null,
     replyAvailable: false,
     activityJobId: '',
@@ -1373,12 +1378,55 @@ export function createPanelController(options = {}) {
     listeners.clear();
   }
 
+  /**
+   * Human decision for an ACP permission request (0.6.0). This is the only
+   * path that can approve: agent-facing tools expose `antigravity_permission`
+   * with action=list only, so the model can never approve its own request.
+   */
+  function decidePermission(decision, optionId) {
+    const view = state.view;
+    const pending = view && view.pendingPermission ? view.pendingPermission : null;
+    if (!pending || !bridgeUp()) return Promise.resolve({ ok: false, code: 'permission_not_pending' });
+    const generation = sessionGeneration;
+    const permissionId = pending.permissionId;
+    const session = state.sessionId;
+    patch({ permissionBusy: true, permissionError: null });
+    return (async () => {
+      try {
+        const result = await bridge.permissionRespond(
+          { permissionId, decision, ...(optionId ? { optionId } : {}) },
+          { session },
+        );
+        if (disposed || generation !== sessionGeneration) return { ok: false, code: 'stale_session' };
+        if (result && result.ok === false) {
+          patch({ permissionBusy: false, permissionError: result.code || 'permission_failed', view: result.view || state.view });
+          return { ok: false, code: result.code || 'permission_failed' };
+        }
+        patch({
+          permissionBusy: false,
+          permissionError: null,
+          view: result && result.view ? result.view : state.view,
+          decidedPermission: result
+            ? { decision: result.decision || decision, decidedBy: result.decidedBy || 'panel', permissionId }
+            : state.decidedPermission,
+        });
+        return { ok: true, permissionId };
+      } catch (error) {
+        if (disposed || generation !== sessionGeneration) return { ok: false, code: 'stale_session' };
+        const code = readErrorCode(error) || 'permission_failed';
+        patch({ permissionBusy: false, permissionError: code });
+        return { ok: false, code };
+      }
+    })();
+  }
+
   return {
     getState: snapshot,
     subscribe,
     dispatch,
     newIntent,
     cancel,
+    decidePermission,
     refresh,
     refreshNativeActivity: () => fetchNativeActivity(),
     readReply,
@@ -1507,6 +1555,15 @@ const PANEL_STYLES = `
 .antigravity-bridge__details-body { display: grid; gap: 6px; margin-top: 6px; }
 .antigravity-bridge__banner, .antigravity-bridge__permission, .antigravity-bridge__notice, .antigravity-bridge__error { margin: 0; padding: 9px 11px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-2); border-left: 3px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.28)); border-radius: var(--dsw-alias-radius-sm, 6px); font-size: 12px; line-height: 1.45; }
 .antigravity-bridge__error { color: var(--dsw-alias-state-error-primary, #b42318); border-left-color: var(--dsw-alias-state-error-primary, #b42318); }
+.antigravity-bridge__permission { display: grid; gap: 6px; color: var(--dsw-alias-label-primary); border-left-color: var(--dsw-alias-state-warn-primary, #b45309); }
+.antigravity-bridge__permission-title { margin: 0; font-size: 12.5px; font-weight: 600; }
+.antigravity-bridge__permission-detail, .antigravity-bridge__permission-name, .antigravity-bridge__permission-hint, .antigravity-bridge__permission-error { margin: 0; font-size: 12px; line-height: 1.45; color: var(--dsw-alias-label-secondary); }
+.antigravity-bridge__permission-name { overflow-wrap: anywhere; }
+.antigravity-bridge__permission-command { margin: 0; padding: 6px 8px; max-height: 160px; overflow: auto; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.08)); border-radius: var(--dsw-alias-radius-sm, 6px); font-family: var(--dsw-alias-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11.5px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+.antigravity-bridge__permission-locations { overflow-wrap: anywhere; }
+.antigravity-bridge__permission-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.antigravity-bridge__permission-actions button { height: 30px; min-height: 30px; padding: 0 12px; color: var(--dsw-alias-label-primary); background: transparent; border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.28)); border-radius: var(--dsw-alias-radius-sm, 6px); cursor: pointer; font: inherit; font-size: 12.5px; font-weight: 500; }
+.antigravity-bridge__permission-actions button[disabled] { cursor: default; opacity: .55; }
 .antigravity-bridge__paths { display: grid; gap: 5px; margin: 6px 0 0; padding: 0; list-style: none; }
 .antigravity-bridge__paths li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-2); border-radius: var(--dsw-alias-radius-sm, 6px); font-size: .78rem; }
 .antigravity-bridge__paths code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2029,11 +2086,79 @@ export function createPanelComponent({ React, translate = createTranslator(), br
     }
 
     const embedded = Boolean(props && props.embedded);
+    const pendingPermission = state.view && state.view.pendingPermission ? state.view.pendingPermission : null;
+    const permissionOptions = pendingPermission && Array.isArray(pendingPermission.options) ? pendingPermission.options : [];
+    const allowOption = permissionOptions.find((option) => option && option.kind === 'allow_once') || permissionOptions.find((option) => option && String(option.kind || '').startsWith('allow'));
+    const denyOption = permissionOptions.find((option) => option && option.kind === 'reject_once') || permissionOptions.find((option) => option && String(option.kind || '').startsWith('reject'));
+    const permissionDetail = pendingPermission && pendingPermission.detail && typeof pendingPermission.detail === 'object'
+      ? pendingPermission.detail
+      : null;
+    const permissionDetailCommand = permissionDetail && typeof permissionDetail.command === 'string'
+      ? permissionDetail.command.slice(0, 2000)
+      : '';
+    const permissionDetailLocations = permissionDetail && Array.isArray(permissionDetail.locations)
+      ? permissionDetail.locations
+          .map((item) => (item && typeof item.path === 'string' ? (item.line ? `${item.path}:${item.line}` : item.path) : ''))
+          .filter((item) => item !== '')
+          .slice(0, 5)
+      : [];
+    const permissionCard = pendingPermission
+      ? h(
+          'div',
+          { className: 'antigravity-bridge__permission', role: 'group', 'aria-label': t('permission.title') },
+          h('p', { className: 'antigravity-bridge__permission-title' }, t('permission.title')),
+          h(
+            'p',
+            { className: 'antigravity-bridge__permission-detail' },
+            `${t('permission.requested')} ${pendingPermission.toolCallId || pendingPermission.kind || ''}`,
+          ),
+          pendingPermission.title ? h('p', { className: 'antigravity-bridge__permission-name' }, String(pendingPermission.title)) : null,
+          permissionDetailCommand
+            ? h('pre', { className: 'antigravity-bridge__permission-command' }, permissionDetailCommand)
+            : null,
+          permissionDetailLocations.length > 0
+            ? h(
+                'p',
+                { className: 'antigravity-bridge__permission-locations' },
+                `${t('permission.locations')} ${permissionDetailLocations.join(' · ')}`,
+              )
+            : null,
+          h('p', { className: 'antigravity-bridge__permission-hint' }, t('permission.userOnly')),
+          state.permissionError
+            ? h('p', { className: 'antigravity-bridge__permission-error' }, `${t('permission.failed')} ${state.permissionError}`)
+            : null,
+          h(
+            'div',
+            { className: 'antigravity-bridge__permission-actions' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'antigravity-bridge__permission-approve',
+                disabled: state.permissionBusy,
+                onClick: () => void controller.decidePermission('approved', allowOption ? allowOption.optionId : undefined),
+              },
+              t('permission.approve'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'antigravity-bridge__permission-reject',
+                disabled: state.permissionBusy,
+                onClick: () => void controller.decidePermission('rejected', denyOption ? denyOption.optionId : undefined),
+              },
+              t('permission.reject'),
+            ),
+          ),
+        )
+      : null;
     const body = h(
       'div',
       { className: 'antigravity-bridge__body' },
       embedded ? null : authBar,
       banners,
+      permissionCard,
       h(
         'label',
         { className: 'antigravity-bridge__field' },

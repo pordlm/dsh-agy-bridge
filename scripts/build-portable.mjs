@@ -119,9 +119,10 @@ if (forbidden.length > 0) {
 } else {
   const distDir = join(root, 'dist')
   mkdirSync(distDir, { recursive: true })
-  const zipPath = join(distDir, `dsh-agy-bridge-${version}.zip`)
-  const stageRoot = mkdtempSync(join(tmpdir(), 'dsh-agy-portable-'))
-  const innerRoot = join(stageRoot, 'dsh-agy-bridge')
+  const packageSlug = String(pkg.name || 'plugin').replace(/^@/, '').replace(/[\/\\]/g, '-')
+  const zipPath = join(distDir, `${packageSlug}-${version}.zip`)
+  const stageRoot = mkdtempSync(join(tmpdir(), 'dsh-antigravity-portable-'))
+  const innerRoot = join(stageRoot, packageSlug)
   try {
     mkdirSync(innerRoot, { recursive: true })
     for (const item of entries) {

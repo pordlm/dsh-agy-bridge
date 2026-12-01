@@ -1,6 +1,6 @@
 - insert:
     - id: antigravity-bridge
-      name: 'dsh-agy-bridge'
+      name: '@pordlm/dsh-antigravity-bridge'
       config:
         agyExecutable: 'agy'
         agyArgs:
@@ -23,5 +23,5 @@
         models: []
         efforts: []
     - id: antigravity-bridge-preset
-      name: 'dsh-agy-bridge/preset'
+      name: '@pordlm/dsh-antigravity-bridge/preset'
       config: {}

@@ -211,7 +211,7 @@ profile 的启用/重载由队长部署；实现阶段只做构建与离线挂�
 - 显式 model 必须是 ACP 原值；`GenerateOptions.model` 是必填项，本实现选择 explicit-only，不提供虚拟 default alias。旧 `config.model` 不覆盖请求。effort 省略时取首次选定模型后 CLI currentValue；显式 low 后省略恢复保存基线。每轮 model → thought setter 的完整响应及最终组合回读必须一致；不可用档位错误含 provider/model/requested/available。
 - 同一 DSH session 的 transport 与 ACP session 可复用；native-sessions.json（`stateFile` 同目录）保存 DSH id、canonical cwd、ACP id、model、system hash、稳定消息 id/hash、assistant digest、baseline、pending turnKey 与最终结果。持久 pending 先于 prompt。历史前缀必须精确多出上轮 assistant 与一个新 user，assistant digest 必须与已确认输出相同。重复/编辑/丢失历史、无 id、工作区改变、system 改变均零 prompt 拒绝。无 sessionId 仅允许隔离单轮。
 - 重启后按 initialize `sessionCapabilities.resume` 的存在优先 resume，其次 `loadSession`；均无则明确失败，不新建替代。load 的历史回放不计入本轮。受理不明持久为 acceptance_unknown，不自动重发。disposal 关闭自有 transports。
-- 恢复失败按真实原因分三类，不再一律伪造成「会话不存在」：`restore_unsupported`（方法未实现 / 能力未声明）、`restore_failed`（连接中断、服务拒绝等其余原因，消息保留原文）、`unknown_session`（服务明确回 -32602 unknown session）。`lib/acp.js` 的 `restoreError()` 负责分类，桥层的空 sessionId 回退同样记为 `restore_failed`。
+- 恢复失败按真实原因分三类，不再一律伪造成「会话不存在」：`restore_unsupported`（方法未实现 / 能力未声明）、`restore_failed`（连接中断、服务拒绝等其余原因，消息保留原文）、`unknown_session`（服务明确回 -32602 unknown session；-32002 且消息含 `hidden` / `another application` / `not accessible` 同样归入 `unknown_session`）。`lib/acp.js` 的 `restoreError()` 负责分类，桥层的空 sessionId 回退同样记为 `restore_failed`。
 - 死连接必须可判定地淘汰：`AcpStdioTransport` 暴露 `isClosed`（子进程已退出或已 close），适配器在复用前用 `isDeadTransport()` 判定，失效条目立即从 `liveSessions` 删除，下一轮在新连接上重新 initialize + resume；不会因为一条断掉的连接让同名 key 永久 `AGY_ACP_EXITED`。
 - 每轮在 transport 上注册的 notification/request 监听器由 disposer 成对移除（`finally` 中 detach），反复 create/dispose 后监听器数量回到 0 基线。
 - 清理阶段自身抛错不再阻断解锁：`finally` 中的落盘与关连接走 `safeSave()`/`safeClose()`，异常经 `onCleanupError({step, error})` 记录（未注入时 `process.emitWarning`），受理状态降级为可重试的 `acceptance_unknown`，不会把后续请求永久卡在 `AGY_ACP_SESSION_BUSY`。
@@ -236,6 +236,51 @@ profile 的启用/重载由队长部署；实现阶段只做构建与离线挂�
 - **便携包白名单与隐私边界**：`scripts/build-portable.mjs` 仅打包 `lib/**`、`client/**`、`locale/**`、`preset/**`、`docs/**`、`CHANGELOG.md`、`README.md`、`LICENSE`（若存在）、`icon.svg`、`cordis.patch.yml`、`package.json`；任何运行期状态/身份/密钥/数据库/日志（`state.json`、`native-sessions.json`、`desktop-target.json`、`machine.json`、`*.foreign-*.json`、`*.corrupt-*`、`*.bak*`、`*.log`、`tmp-*`、`results/**`、`node_modules`、`.env`、`*.pem`、`*.key`、`*.sqlite`、`*.db`）均被拒绝打包，确保便携包**不含任何运行期状态或个人数据**。
 - **桌面探测只读**：面板「识别本地 Antigravity」按钮调用 `desktopDetect` RPC（内部 `action: 'inspect'` 不带 `target`），仅返回候选标题、`pid`、`hwnd`、`documentUriCount` 与 `isForeground`，绝不写入 `desktop-target.json`、不固定窗口、不抢焦点。
 - **已知限制（catalog 缓存）**：`native-sessions.json.catalog.json` 为非敏感共享模型缓存，含公开模型目录、无会话/绑定/路径，故不绑 `machineId`（换机失效换不来隐私收益）。
+
+## 并发隔离（0.6.0）
+
+- **两层问题分开解决**：layer A 是「同一 `agy` 进程内多会话」的状态串扰，lever 是 `--process-per-session`（`agyProcessPerSession`）；layer B 是「多个宿主进程共用一个 `agy` 数据目录」，lever 是每实例独立 `--gemini-dir`（`agyIsolation: 'per-instance'` / 显式 `agyDataDir`）。0.5.7 两者都没有，因此两人同时 `session/new` 必现 `Internal error`（假 ACP 夹具 `scripts/offline-test.mjs --fake-shared-acp` 复现：共享目录 2/2 冲突，`per-instance` 2/2 成功）。
+- **目录与指纹**：`resolveIsolationPlan(config)` 计算 `<dirname(stateFile)>/agy-data/<label|v1>-<fingerprint12>/`，其中 `fingerprint12 = sha256(realpath(dirname(stateFile)).toLowerCase())[0:12]`；同一状态目录重启复用同一 key，不同宿主/不同 `stateFile` 自然分开。自动目录写入 `.bridge-agy-data.json`（`{managedBy, markerVersion, createdAt, key, fingerprint, mode}`），**显式 `agyDataDir` 不写标记、永不参与 GC**。
+- **失败语义**：显式目录与自动 `per-instance` 目录创建失败**都**抛 `AGY_ISOLATION_DIR_UNAVAILABLE`（配置错误，fail-closed，不静默降级为 `inherit`）；确实不需要隔离时必须显式写 `agyIsolation: 'inherit'`。
+- **argv 只追加不改写**：已有 `--gemini-dir` / `--process-per-session` 时不重复追加；其它 `agyArgs` 原样保留，默认（`inherit` + 关闭）argv 仍是 `['acp']`，与 0.5.7 逐字一致。
+- **并发上限**：`agyMaxConcurrentPrompts`（0 = 不限，1..64）在 `Bridge.beginSend` 派发前统计非终态 ACP job；达到上限直接返回 `AGY_CONCURRENCY_LIMIT`，**不创建 job、不写状态、不排队、不重发**。它与每会话锁是两个机制：同一会话的第二条 prompt 仍然命中 `busy`（`AGY_ACP_SESSION_BUSY`），即使 `per-instance` 已开启（离线回归有专项断言）。
+- **GC**：`agyDataGcRetain`（0 = 关闭）在 `Bridge.start()` 后 60s 首次运行、之后每 6h，timer 全部 `unref` 并在 `dispose()` 清理；仅扫描 `<stateDir>/agy-data/` 下**带受管标记**的目录，排除当前 key，只在目录 `mtime` 超过 7 天时删除（`rename` 到 `<dir>.deleting-<ts>` 再递归删除，`EBUSY/EPERM` 只记录 skip）；有在途 job 或 `processPerSession` 时整轮跳过（日志 `agy-data-gc-skip reason=…`）。
+- **可观测**：`antigravity_config` 输出 `isolation` 对象；启动日志 `agy-isolation mode=… dir=… fingerprint=… processPerSession=… argv=…`；派发日志 `agy-isolation event=dispatch job=… mode=… key=…`；GC 日志 `agy-data-gc removed=… skipped=… retain=…`。
+- **cancel 与待批权限**：0.5.7/t3 的权限应答是**同步**的（`acpPermissionPolicy` 在收到 `session/request_permission` 时立即答复 reject/allow_once），不存在「跨轮悬挂的待批队列」，因此 `cancelJob` 无需额外清理；t4 引入可挂起的权限卡片后，`cancelJob` 的 ACP 分支会**先撤销该 job 的 pending 权限请求**（`cancelPendingPermissions`，审计 `decidedBy='cancel'`），再发送 `session/cancel`，不会留下等待人类批准的悬挂状态。
+
+### 诊断日志轮转（0.6.1）
+
+- **落点不变**：仍是 `<stateFile>.log`，一次 `trace()` 一次 `appendFileSync`，内容只含 `nowIso()` 与调用方给的行（阶段、错误码、job id、isolation/GC 事件），不含回复正文或文件内容。
+- **轮转**：`trace()` 在追加前调用 `rotateLogIfNeeded(file, logMaxBytes, logKeep)`：`logMaxBytes = 0` 直接不轮转；`logKeep = 0` 把当前文件截断为空；否则删掉最旧的 `.log.<keep>`，把 `.log.i` 依次改名为 `.log.i+1`，再把 `.log` 改成 `.log.1`。改名丢失（ENOENT）不算失败，其它异常照常上抛给 `trace()` 的 catch。
+- **失败语义**：轮转抛错 → 写一次 stderr（`日志轮转失败（cause），继续写当前文件。`）后继续追加；`appendFileSync` 抛错 → 写一次 stderr（`写诊断日志失败（cause），本次已跳过。`）。每进程只提示一次（`this.logWarned`），避免日志风暴，且**绝不把异常抛给派发/唤醒调用方**。
+- **验证**：`scripts/offline-test.mjs` 的 «log rotation (0.6.1)» 一节覆盖触发、保留数量、`0` 关闭、`logKeep=0` 截断、非法值拒绝、Bridge 自身轮转与写失败不抛。
+
+### 权限卡片（0.6.0，`permissionPolicy: 'ask'`）
+
+- **状态机**：`session/request_permission` → `Bridge.handlePermissionRequest` 以 `sessionId` 定位 job（`jobForSession`）→ 生成 `permissionId` 并写 `job.pendingPermission`（`title` / `toolCallId` / `kind` / `options` / `requestedAt` / `expiresAt`）→ 返回 Promise 给 ACP 客户端；`decidePermission`（面板 RPC `permissionRespond`）或超时/取消/重启调用 `finishPermission` 收尾，写 `job.lastPermission` 与审计。无 job 时立即 `rejected`（`decidedBy='no_job'`）；同 job 已有 pending 时新请求立即 `rejected`（`decidedBy='busy_pending'`）。
+- **授权边界（DSH user-actions.md:11）**：模型侧只有只读工具 `antigravity_permission`（`action='list'`，schema 不接受 approve/reject/allow_always）；决策入口只有面板 RPC `permissionRespond`（owner 校验，跨 owner `not_owner`）。`acpPermissionPolicy` 仍只允许 `reject|allow_once`，模型路由永不出卡片。
+- **超时与审计**：`permissionTimeoutMs`（默认 `120000`，`0` = 不设定时器，上限 `600000`）到期按拒绝处理，`decidedBy='timeout'`；每次决策追加到 `<stateDir>/permission-audit.jsonl`（>5 MB 轮转为 `permission-audit.<ts>.jsonl`），内容含 `permissionId/jobId/sessionId/decision/decidedBy/optionId/at`。
+- **重载/退出/取消**：`cancelStalePermissions()` 把加载时的 pending 置 `cancelled`（`decidedBy='restart'`），`dispose()` 置 `cancelled`（`decidedBy='shutdown'`），`cancelJob` 置 `cancelled`（`decidedBy='cancel'`）——一律留痕，不静默丢弃。
+- **视图**：`antigravity_read`/`antigravity_list` 在存在时返回 `pendingPermission` 与 `lastPermission`（无则字段缺席）；`antigravity_wait` 超时遇 pending 时返回 `permissionPending` 与 `pendingCount`，提示「等人类在面板决定」。面板卡片显示标题/工具/选项/到期时间，并禁用重复点击。
+
+## MCP 双向桥（0.6.0，默认关闭）
+
+### 注入方向（bridge → agy）
+
+- **单一来源**：`AcpClient.mcpServersParam()` 深拷贝 `this.mcpServers`，`session/new`、`session/resume`、`session/load` 三处调用它（此前都是字面量 `[]`）。任何一处改动都必须经过 `setMcpServers()`，避免三处再次漂移；`scripts/offline-test.mjs` 用源码断言锁住「恰好 3 处调用、0 处字面量」。
+- **形状**：ACP v1 stdio `{ name, command, args?, env?: [{name,value}], cwd? }`。`env` 在配置里既可写数组（推荐）也可写对象，`normalizeMcpServers` 统一成数组并按 `process.env` 展开 `${VAR}` / `$VAR`。
+- **校验（配置解析期，`lib/acp.js:normalizeMcpServers`）**：列表 ≤8；`name` 匹配 `^[a-zA-Z0-9._-]{1,64}$` 且唯一；`command` 与可选 `cwd` 必须是绝对路径；`args` ≤32 个字符串、每个 ≤4096 字符且不含 NUL；`env` ≤16 项、名字匹配 `^[A-Za-z_][A-Za-z0-9_]*$`、值 ≤4096，**只允许 `DSH_AGY_BRIDGE_*`**（`PATH`/`NODE_OPTIONS`/`NODE_PATH`/`LD_PRELOAD`/`DYLD_*`/`GEMINI*`/`GOOGLE*`/其它 `DSH_*` 一律拒绝）。违规抛 `Error('AGY_MCP_CONFIG_INVALID: …')`，消息只含字段路径与变量名——**env 值永不进入报错或日志**（`antigravity_config` 也只回 `envNames`）。
+- **信任边界**：`mcpServers` 只有部署者能通过 `cordis.patch.yml` 写入；Web 面板与 agent 工具都无法修改（配置一个 server = 授权它执行任意代码，属 `user-actions.md:11` 的 user-only 动作）。
+- **与模型路由分离**：`lib/model-adapter.js` 与 `lib/model-catalog.js` 仍传 `mcpServers: []`，`scripts/tool-call-bridge-test.mjs` 有断言；因此配置 MCP 不会改变原生 provider 行为，也不会让模型路由间接拿到 MCP 工具。
+- **运行期失败**：server 起不来时 `session/new` 的错误原样来自 agy（错误码用 agy 的），消息里只附 server 的 `name` 列表；`AGY_MCP_CONFIG_INVALID` 只在配置解析阶段出现。
+
+### 服务端方向（同仓只读 stdio server）
+
+- 入口 `lib/mcp-server.mjs`（`node lib/mcp-server.mjs`，或 `package.json` 的 `mcp-server` 脚本）。传输为换行分隔 JSON（NDJSON），stdout 只写协议消息，日志一律走 stderr。
+- **状态来源**：`DSH_AGY_BRIDGE_STATE` → `$DSH_HOME/antigravity-bridge/state.json` → `LOCALAPPDATA/dsh/antigravity-bridge/state.json`；`StateReader` 按 `mtime+size` 做 1 秒缓存，只读、不写。缺失/损坏时 `bridge_status` 返回 `{ok:false, code:'state_unavailable'}`，进程不崩。
+- **工具与 fail-closed**：默认启用 `bridge_status`、`bridge_relay_brief`；`bridge_list_jobs`、`bridge_read_job` 必须在 `DSH_AGY_BRIDGE_MCP_TOOLS` 白名单里，且配置了 `DSH_AGY_BRIDGE_MCP_SCOPE`（= job 的 `ownerAgentId`）才返回数据，否则 `tool_disabled` / `scope_required`；跨 scope 一律 `not_owner`。`tools/list` 只列已启用工具。这四个工具**都不写状态、不建 job、不派发/取消**，也不提供任何 DSH 团队工具（`send_message`/`claim_task`/`update_task` 故意缺席——那需要 DSH 侧协议，属 roadmap）。
+- **协议细节**：`initialize` 只在客户端版本 ∈ {`2024-11-05`,`2025-06-18`} 时回显该版本，否则回 `2025-06-18`；`notifications/*` 一律不应答（含 `notifications/initialized`）；未知方法 `-32601`、`tools/call` 参数非法 `-32602`、内部异常 `-32603`、非 JSON / `jsonrpc!=='2.0'` / 批量数组 / 单行 >1 MB → `-32600`；stdin EOF 正常退出 0，`SIGTERM`/`SIGINT` 立即退出。
+- **不在 MVP 内**：HTTP/SSE transport、任何写操作、把 MCP server 当 DSH 工具注册、团队协议面（规划文档 `notes/PLAN-0.6-2026-12-01.md` 只存在于源码仓，发布包不含 `notes/`）。
 
 ## 桌面备用通道（Desktop Fallback v1）
 
@@ -268,8 +313,8 @@ profile 的启用/重载由队长部署；实现阶段只做构建与离线挂�
 
 ## 安装与配置
 
-插件用 `cordis.patch.yml` 的两个 `insert` 行部署：`dsh-agy-bridge`（任务桥 +
-Web 服务）和 `dsh-agy-bridge/preset`（零工具
+插件用 `cordis.patch.yml` 的两个 `insert` 行部署：`@pordlm/dsh-antigravity-bridge`（任务桥 +
+Web 服务）和 `@pordlm/dsh-antigravity-bridge/preset`（零工具
 `antigravity-acp-text` 预设）。可用 profile `cordis.patch.yml` 或 bundle 安装，
 再由 `dsh --profile <name> --dump-config` 检查合成配置。运行时保存自身配置必须走
 `ctx.get('configEditor').edit(entry, ...)`，不能直接改写活动 profile。活动 Web
@@ -328,7 +373,7 @@ node scripts/offline-test.mjs
 业务测试不覆盖真实 Host 注册时的 schema 拒绝路径。可用 `--validator <绝对路径>` 或
 `DSH_JSON_SCHEMA_VALIDATOR` 指定 validator；否则在本机 DSH 安装中自动发现。
 
-部署后用 `plugin_manager({ action: 'set_bundle', target: 'dsh-agy-bridge',
+部署后用 `plugin_manager({ action: 'set_bundle', target: '@pordlm/dsh-antigravity-bridge',
 enabled: false })`，再对同一 target 设置 `enabled: true`，即可在同一 DSH 进程中热重载，
 无需重启；确认返回 `application: "applied"`。预检不会自行部署或重载。
 两次现场失败、热修和真实验证见 [Round1 部署记录](../../../results/deploy-round1.md)。
@@ -342,6 +387,27 @@ enabled: false })`，再对同一 target 设置 `enabled: true`，即可在同�
 - 只有 `attachments` 列出的路径会被读取；`path_refs` 不读取。
 - 状态文件只保存 job 元数据、请求参数和回复文本；不保存附件内容或凭据。
 - 不自动修改 DSH 活动配置、Antigravity 安装或真实桌面会话。
+- Headless（`antigravity_run`）：只把用户请求的文本作为 argv 参数或一行 stdin JSON 传给 `agy --print`，
+  不读取任何文件、不携带 DSH 私有变量（`DSH_*` 与凭据类变量在子进程环境中被剔除），
+  不接受 `--dangerously-skip-permissions`、`--worker` 或 acp 专属的目录/进程开关。
+
+## Headless 一次性执行（`antigravity_run`，0.6.0）
+
+- **入口与实现**：工具在 `lib/index.js` 注册，参数规约在 `lib/run.js`，命令拼装/流式解析/超时与
+  清理在 `lib/headless.js`，配置校验在 `lib/config-normalizer.js`。不经过 `Bridge`，因此不建 job、
+  不写 `state.json`/`native-sessions.json`、不占会话锁、不唤醒成员。
+- **提示通道**：短提示用 `--print=<文本>`；含换行或超过 4000 字符时改为 `--print=` +
+  `--input-format stream-json`，stdin 只写一行 `{"type":"user","message":{...}}` 后立即 `end()`（EOF）。
+  两条通道互斥，`--output-format stream-json` 始终存在，`--print-timeout` 始终带单位（如 `300s`）。
+- **结束判定**：唯一证据是 `result` 事件 `subtype === 'success'`；没有该事件、subtype 不是 success、
+  非零退出、`is_error` 都判 failed（错误码分别按是否非零退出归类）。解析器按行增量解析 8 MB 上限，
+  记录非 JSON 行计数，EOF 残留半行按截断处理。
+- **超时**：`timeout_sec`（默认 `headlessTimeoutSec=300`，上限 1800）→ `--print-timeout <n>s`；
+  工具自身在 `n+5s` 后强杀进程树（kill → 2s 后 `taskkill /T /F`），并返回 `AGY_HEADLESS_TIMEOUT`。
+- **副作用与审计**：`--dry-run` 只渲染脱敏 argv 与截断的 stdin 预览；`allow_resume: true` + `conversation_id`
+  才把数据目录里的会话文件复制到临时 HOME 并透传 `--conversation`，运行结束删除临时 HOME。
+- **并发**：`headlessMaxConcurrent`（默认 2）只限制 headless 子进程数，与 ACP 的
+  `agyMaxConcurrentPrompts` 独立；超出直接拒绝（`AGY_CONCURRENCY_LIMIT`，`details.scope='headless'`）。
 
 ## Antigravity CLI 登录入口（Web 面板按需授权）
 

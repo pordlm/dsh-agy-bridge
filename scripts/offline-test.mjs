@@ -10,19 +10,23 @@
 
 import { createHash } from 'node:crypto'
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { apply } from '../lib/index.js'
-import { Bridge, defaultConfig } from '../lib/bridge.js'
-import { AcpClient, acpBackend, pickModelOption, pickThoughtOption } from '../lib/acp.js'
+import { Bridge, agyDataFingerprint, defaultConfig, gcAgyDataDirs, rotateLogIfNeeded } from '../lib/bridge.js'
+import { AcpClient, acpBackend, normalizeMcpServers, normalizePermissionDetail, pickModelOption, pickThoughtOption, restoreError } from '../lib/acp.js'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
 const mockPath = join(here, 'mock-agy-acp.mjs')
@@ -55,7 +59,10 @@ function readEvents(file) {
 }
 
 class Harness {
-  constructor(name, { mockArgs = [], stateSeed = null, autoWake = true, mountLlm = false } = {}) {
+  constructor(
+    name,
+    { mockArgs = [], stateSeed = null, autoWake = true, mountLlm = false, agyArgs = null, configExtras = {} } = {},
+  ) {
     this.name = name
     this.temp = mkdtempSync(join(tmpdir(), `ag-bridge-${name}-`))
     this.logPath = join(this.temp, 'events.jsonl')
@@ -105,7 +112,7 @@ class Harness {
     }
     apply(ctx, {
       agyExecutable: process.execPath,
-      agyArgs: [
+      agyArgs: agyArgs ?? [
         mockPath,
         `--state=${this.statePath}`,
         `--log=${this.logPath}`,
@@ -118,6 +125,7 @@ class Harness {
       pollMs: 1000,
       autoWake,
       maxReplyChars: 20000,
+      ...configExtras,
     })
     this.tools = tools
   }
@@ -2207,8 +2215,1058 @@ async function main() {
       rmSync(temp, { recursive: true, force: true })
     }
   }
+
+  // 36. 0.6.0 concurrency isolation: defaults, validation, directory layout,
+  // same-session serialization, the optional ceiling, GC, and the shared-data
+  // conflict that motivated the whole feature.
+  {
+    const temp = mkdtempSync(join(tmpdir(), 'ag-bridge-isolation-'))
+    try {
+      const stateFile = join(temp, 'a', 'state.json')
+      const base = defaultConfig({ cwd: temp, stateFile })
+      check(
+        'isolation defaults keep the 0.5.7 argv and stay inherit',
+        base.agyArgs.join(' ') === 'acp' && base.isolation.mode === 'inherit' && base.isolation.agyDataDir === '',
+        base.agyArgs.join(' '),
+      )
+      for (const [label, bad] of [
+        ['agyIsolation', { agyIsolation: 'shared' }],
+        ['agyDataDir', { agyDataDir: 'relative/dir' }],
+        ['agyDataLabel', { agyDataLabel: 'Bad Label' }],
+        ['agyProcessPerSession', { agyProcessPerSession: 'yes' }],
+        ['agyMaxConcurrentPrompts', { agyMaxConcurrentPrompts: 65 }],
+        ['agyDataGcRetain', { agyDataGcRetain: 17 }],
+      ]) {
+        let message = ''
+        try {
+          defaultConfig({ cwd: temp, stateFile, ...bad })
+        } catch (error) {
+          message = String(error?.message ?? error)
+        }
+        check(`isolation rejects an invalid ${label}`, /^antigravity-bridge: agy/.test(message), message)
+      }
+
+      const per = defaultConfig({ cwd: temp, stateFile, agyIsolation: 'per-instance' })
+      const expectedKey = `v1-${agyDataFingerprint(stateFile)}`
+      const expectedDir = join(dirname(stateFile), 'agy-data', expectedKey)
+      check(
+        'per-instance appends --gemini-dir with a stable fingerprint key',
+        per.agyArgs.join('|') === `acp|--gemini-dir|${expectedDir}` &&
+          per.isolation.mode === 'per-instance' &&
+          per.isolation.key === expectedKey,
+        per.agyArgs.join(' '),
+      )
+      check(
+        'per-instance dir exists and carries the managed marker',
+        existsSync(join(per.isolation.agyDataDir, '.bridge-agy-data.json')),
+      )
+      check(
+        'isolation dir stays inside the configured state directory (never the C: user profile)',
+        resolve(per.isolation.agyDataDir).toLowerCase().startsWith(`${resolve(dirname(stateFile)).toLowerCase()}`) &&
+          resolve(per.isolation.agyDataDir).toLowerCase().includes(`${join('', 'agy-data').toLowerCase()}`),
+        per.isolation.agyDataDir,
+      )
+      const again = defaultConfig({ cwd: temp, stateFile, agyIsolation: 'per-instance', agyArgs: per.agyArgs.slice() })
+      check(
+        'repeated config never duplicates argv',
+        again.agyArgs.length === 3 && again.isolation.agyDataDir === per.isolation.agyDataDir,
+        again.agyArgs.join(' '),
+      )
+      const other = defaultConfig({ cwd: temp, stateFile: join(temp, 'b', 'state.json'), agyIsolation: 'per-instance' })
+      check(
+        'different state dirs get different fingerprints',
+        other.isolation.fingerprint !== per.isolation.fingerprint,
+        `${per.isolation.fingerprint} != ${other.isolation.fingerprint}`,
+      )
+      const labelled = defaultConfig({ cwd: temp, stateFile, agyIsolation: 'per-instance', agyDataLabel: 'member-a' })
+      check(
+        'agyDataLabel changes the key inside the allowed pattern',
+        labelled.isolation.key === `member-a-${per.isolation.fingerprint}`,
+        labelled.isolation.key,
+      )
+      const explicitDir = join(temp, 'explicit-data')
+      const explicitCfg = defaultConfig({ cwd: temp, stateFile, agyIsolation: 'per-instance', agyDataDir: explicitDir })
+      check(
+        'an explicit agyDataDir wins over per-instance',
+        explicitCfg.isolation.mode === 'explicit' &&
+          explicitCfg.isolation.agyDataDir === resolve(explicitDir) &&
+          explicitCfg.agyArgs.includes(resolve(explicitDir)),
+        explicitCfg.isolation.agyDataDir,
+      )
+      // review R1: an automatic per-instance directory that cannot be created
+      // must fail loudly — no silent fallback to `inherit`, no opt-out knob.
+      const brokenState = join(temp, 'broken', 'state.json')
+      mkdirSync(dirname(brokenState), { recursive: true })
+      writeFileSync(join(dirname(brokenState), 'agy-data'), 'not a directory', 'utf8')
+      let isolationError = null
+      try {
+        defaultConfig({ cwd: temp, stateFile: brokenState, agyIsolation: 'per-instance' })
+      } catch (error) {
+        isolationError = error
+      }
+      check(
+        'an unusable per-instance data dir throws instead of falling back to inherit',
+        isolationError?.code === 'AGY_ISOLATION_DIR_UNAVAILABLE' &&
+          /agy 数据目录不可用/.test(String(isolationError?.message ?? '')),
+        String(isolationError?.message ?? 'no error'),
+      )
+      const pps = defaultConfig({ cwd: temp, stateFile, agyProcessPerSession: true, agyArgs: ['acp', '--process-per-session'] })
+      check(
+        '--process-per-session is appended at most once',
+        pps.agyArgs.filter((arg) => arg === '--process-per-session').length === 1,
+        pps.agyArgs.join(' '),
+      )
+
+      // Same session stays serialized: the per-session lock is a different
+      // mechanism from the process/state isolation and is never relaxed by it.
+      const ctx = { agents: { get: () => undefined } }
+      const stubBackend = { capabilities: async () => ({}), close() {} }
+      const same = new Bridge(
+        ctx,
+        defaultConfig({ cwd: temp, stateFile: join(temp, 'same', 'state.json'), agyIsolation: 'per-instance', backend: stubBackend }),
+      )
+      try {
+        const first = same.beginSend({ agentId: 'agent-a', conversationId: 'conv-1', message: 'first', requested: {} })
+        const second = same.beginSend({ agentId: 'agent-a', conversationId: 'conv-1', message: 'second', requested: {} })
+        check(
+          'same session still refuses a concurrent second prompt with isolation on',
+          Boolean(first.job) && second.error?.code === 'busy',
+          second.error?.code ?? 'no error',
+        )
+      } finally {
+        same.dispose()
+      }
+
+      const gateState = join(temp, 'gate', 'state.json')
+      const gate = new Bridge(
+        ctx,
+        defaultConfig({ cwd: temp, stateFile: gateState, agyMaxConcurrentPrompts: 1, backend: stubBackend }),
+      )
+      try {
+        const first = gate.beginSend({ agentId: 'agent-a', message: 'one', requested: {} })
+        const second = gate.beginSend({ agentId: 'agent-b', message: 'two', requested: {} })
+        const disk = existsSync(gateState) ? JSON.parse(readFileSync(gateState, 'utf8')) : { jobs: {} }
+        check(
+          'the optional ceiling refuses the second job without writing state',
+          Boolean(first.job) &&
+            second.error?.code === 'AGY_CONCURRENCY_LIMIT' &&
+            Object.keys(disk.jobs ?? {}).length === 1,
+          second.error?.message ?? 'no error',
+        )
+      } finally {
+        gate.dispose()
+      }
+
+      // GC only touches its own marked directories, and only after 7 days.
+      const gcState = join(temp, 'gc', 'state.json')
+      const gcRoot = join(dirname(gcState), 'agy-data')
+      const older = new Date(Date.now() - 9 * 24 * 60 * 60 * 1000)
+      const makeManaged = (name, createdAt, mtime = older) => {
+        const dir = join(gcRoot, name)
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(
+          join(dir, '.bridge-agy-data.json'),
+          JSON.stringify({ managedBy: 'dsh-agy-bridge', markerVersion: 1, createdAt, key: name, fingerprint: 'x', mode: 'per-instance' }),
+          'utf8',
+        )
+        utimesSync(dir, mtime, mtime)
+        return dir
+      }
+      const keepDir = makeManaged('v1-keep', '2026-11-01T00:00:00.000Z')
+      const staleDir = makeManaged('v1-stale', '2026-10-01T00:00:00.000Z')
+      const retainedDir = makeManaged('v1-retained', '2026-10-02T00:00:00.000Z')
+      const freshDir = makeManaged('v1-fresh', '2026-09-01T00:00:00.000Z', new Date())
+      const unmarkedDir = join(gcRoot, 'not-managed')
+      mkdirSync(unmarkedDir, { recursive: true })
+      const gcOutcome = gcAgyDataDirs({ stateFile: gcState, retain: 1, keepDir })
+      check(
+        'gc removes only stale managed dirs and never the current or unmarked ones',
+        !existsSync(staleDir) &&
+          existsSync(keepDir) &&
+          existsSync(retainedDir) &&
+          existsSync(freshDir) &&
+          existsSync(unmarkedDir) &&
+          gcOutcome.removed.length === 1,
+        `removed=${gcOutcome.removed.join(',')} skipped=${gcOutcome.skipped.map((item) => item.reason).join(',')}`,
+      )
+
+      // Offline fixture: two live processes on the same agy data dir reproduce
+      // the real `session/new Internal error`; per-instance dirs remove it.
+      const sharedData = join(temp, 'shared-agy-data')
+      const fakeArgs = (data) => [fileURLToPath(import.meta.url), '--fake-shared-acp', ...(data ? [`--data=${data}`] : [])]
+      const sharedA = new Harness('share-a', { agyArgs: fakeArgs(sharedData), autoWake: false })
+      const sharedB = new Harness('share-b', { agyArgs: fakeArgs(sharedData), autoWake: false })
+      try {
+        const shared = await Promise.allSettled([
+          sharedA.call('antigravity_config', {}),
+          sharedB.call('antigravity_config', {}),
+        ])
+        const conflicted = shared.filter(
+          (item) => item.status === 'rejected' && /Internal error/i.test(String(item.reason?.message ?? item.reason)),
+        )
+        check(
+          'shared agy data dir reproduces the session/new Internal error',
+          conflicted.length === 2,
+          `${conflicted.length}/2 conflicted`,
+        )
+      } finally {
+        await sharedA.close()
+        await sharedB.close()
+      }
+
+      const isoA = new Harness('iso-a', { agyArgs: fakeArgs(''), autoWake: false, configExtras: { agyIsolation: 'per-instance' } })
+      const isoB = new Harness('iso-b', { agyArgs: fakeArgs(''), autoWake: false, configExtras: { agyIsolation: 'per-instance' } })
+      try {
+        const isolated = await Promise.allSettled([
+          isoA.call('antigravity_config', {}),
+          isoB.call('antigravity_config', {}),
+        ])
+        const created = isolated.filter(
+          (item) => item.status === 'fulfilled' && String(item.value?.sessionId ?? '').startsWith('acp-'),
+        )
+        check(
+          'per-instance isolation removes the session/new conflict',
+          created.length === 2,
+          `${created.length}/2 created`,
+        )
+        const reported = isolated[0].status === 'fulfilled' ? isolated[0].value?.isolation : null
+        check(
+          'antigravity_config reports the isolation object',
+          Boolean(
+            reported &&
+              reported.mode === 'per-instance' &&
+              String(reported.fingerprint).length === 12 &&
+              String(reported.agyDataDir).includes('agy-data'),
+          ),
+          JSON.stringify(reported ?? null),
+        )
+        check(
+          'the isolation dirs of two instances differ',
+          Boolean(reported && reported.agyDataDir !== (isolated[1].value?.isolation?.agyDataDir ?? reported.agyDataDir)),
+        )
+      } finally {
+        await isoA.close()
+        await isoB.close()
+      }
+    } finally {
+      rmSync(temp, { recursive: true, force: true })
+    }
+  }
+
+  // 26b. review t8 #5: a session living under another agyDataDir (hidden window /
+  //      another application) must classify as unknown_session, not as a transport
+  //      failure the caller might retry.
+  {
+    const hidden = restoreError('session/resume', 'acp-old', {
+      data: { rpcCode: -32002 },
+      message: 'session is hidden behind another application window and not accessible',
+    })
+    check(
+      'a -32002 hidden/another-application session is unknown_session',
+      hidden.code === 'unknown_session',
+      String(hidden.code),
+    )
+    const plain = restoreError('session/resume', 'acp-old', {
+      data: { rpcCode: -32602 },
+      message: 'unknown session acp-old',
+    })
+    check('a -32602 unknown session stays unknown_session', plain.code === 'unknown_session', String(plain.code))
+    const transport = restoreError('session/resume', 'acp-old', {
+      data: { rpcCode: -32603 },
+      message: 'stream closed',
+    })
+    check('a transport failure stays restore_failed', transport.code === 'restore_failed', String(transport.code))
+  }
+
+  // 27. Interactive permission queue (0.6.0): pending record, human decision,
+  //     timeout, busy rejection, cancel and restart handling.
+  {
+    const { AntigravityBridgeService } = await import('../lib/web-remote.js')
+    const temp = mkdtempSync(join(tmpdir(), 'ag-bridge-perm-'))
+    const statePath = join(temp, 'state.json')
+    const jobId = 'job-perm-1'
+    const sessionId = 'acp-sess-perm'
+    const jobSeed = {
+      jobId,
+      ownerAgentId: 'agent-a',
+      conversationId: sessionId,
+      status: 'accepted',
+      phase: 'waiting',
+      wakeState: 'pending',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      message: 'PERMISSION demo',
+      reply: null,
+    }
+    const seed = (extra = {}) =>
+      writeFileSync(
+        statePath,
+        JSON.stringify(
+          { version: 3, jobs: { [jobId]: { ...jobSeed, ...extra } }, owners: {}, locks: {}, workspaces: {}, legacy: {} },
+          null,
+          2,
+        ),
+        'utf8',
+      )
+    const makeBridge = (extras = {}) =>
+      new Bridge(
+        { logger: { warn: (line) => console.log(`WARN[perm] ${line}`) }, effect: (fn) => fn() },
+        defaultConfig({
+          agyExecutable: process.execPath,
+          agyArgs: [mockPath],
+          cwd: temp,
+          stateFile: statePath,
+          permissionPolicy: 'ask',
+          permissionTimeoutMs: 0,
+          ...extras,
+        }),
+      )
+    const request = () => ({
+      sessionId,
+      toolCallId: 'perm-tool',
+      title: 'Write a synthetic file',
+      kind: 'edit',
+      status: 'pending',
+      options: [
+        { optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' },
+        { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+      ],
+    })
+    try {
+      // 27a. Pending record + approval through the user-only panel RPC.
+      seed()
+      const bridge = makeBridge()
+      const decidedPromise = bridge.handlePermissionRequest(request())
+      const listed = bridge.listPermissions('agent-a')
+      const pending = listed.pending[0]
+      check('permission request enters the pending queue', Boolean(pending && pending.permissionId), String(listed.pending.length))
+      check(
+        'pending payload carries title/toolCallId/options/requestedAt',
+        Boolean(
+          pending &&
+            pending.title === 'Write a synthetic file' &&
+            pending.toolCallId === 'perm-tool' &&
+            pending.options.length === 2 &&
+            Number(pending.requestedAt) > 0,
+        ),
+        JSON.stringify(pending ?? null),
+      )
+      check('another owner sees no pending permission', bridge.listPermissions('agent-b').pending.length === 0)
+      const service = new AntigravityBridgeService({ ctx: {}, bridge, config: bridge.config })
+      const foreign = await service.permissionRespond({ id: 'agent-b' }, { permissionId: pending.permissionId, decision: 'approved' })
+      check('cross-owner decision is refused', foreign.ok === false, JSON.stringify(foreign))
+      const approved = await service.permissionRespond(
+        { id: 'agent-a' },
+        { permissionId: pending.permissionId, decision: 'approved', optionId: 'allow-once' },
+      )
+      const decision = await decidedPromise
+      check('panel RPC approves the request', approved.ok === true && approved.decidedBy === 'panel', JSON.stringify(approved))
+      check('approval resolves with the allow option', decision.decision === 'approved' && decision.optionId === 'allow-once', JSON.stringify(decision))
+      check('job records the last decision', bridge.state.jobs[jobId].lastPermission?.decidedBy === 'panel')
+      check('pending queue is empty after the decision', bridge.listPermissions('agent-a').pending.length === 0)
+      const audit = readFileSync(join(temp, 'permission-audit.jsonl'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => JSON.parse(line))
+      check('approval is audited', audit.some((line) => line.decision === 'approved' && line.decidedBy === 'panel'), String(audit.length))
+      const twice = bridge.decidePermission({ permissionId: pending.permissionId, decision: 'approved' })
+      check('deciding twice is rejected', twice.ok === false && twice.code === 'permission_not_pending', JSON.stringify(twice))
+
+      // 27b. A second request while one is pending is rejected explicitly.
+      seed()
+      const busyBridge = makeBridge()
+      const first = busyBridge.handlePermissionRequest(request())
+      const busy = await busyBridge.handlePermissionRequest(request())
+      check('duplicate request on the same job is refused', busy.decision === 'rejected' && busy.decidedBy === 'busy_pending', JSON.stringify(busy))
+      busyBridge.cancelPendingPermissions('cancel')
+      const cancelled = await first
+      check('cancel clears the pending queue', cancelled.decision === 'cancelled' && cancelled.decidedBy === 'cancel', JSON.stringify(cancelled))
+      check('cancel records the decision', busyBridge.state.jobs[jobId].lastPermission?.decidedBy === 'cancel')
+
+      // 27c. No decision → timeout rejection, still audited.
+      seed()
+      const timeoutBridge = makeBridge({ permissionTimeoutMs: 80 })
+      const timed = await timeoutBridge.handlePermissionRequest(request())
+      check('timeout rejects by default', timed.decision === 'rejected' && timed.decidedBy === 'timeout', JSON.stringify(timed))
+      check('timeout is audited', stressAuditHas(temp, (line) => line.decidedBy === 'timeout'))
+
+      // 27d. A restart cancels anything left pending instead of dropping it.
+      seed({
+        pendingPermission: {
+          permissionId: 'perm-stale',
+          jobId,
+          sessionId,
+          toolCallId: 'perm-tool',
+          title: 'Write a synthetic file',
+          kind: 'edit',
+          options: [{ optionId: 'reject-once', kind: 'reject_once', name: 'Reject' }],
+          requestedAt: Date.now(),
+          expiresAt: 0,
+        },
+        permissionPending: true,
+      })
+      const reloaded = makeBridge()
+      check('restart cancels the stale pending request', reloaded.listPermissions('agent-a').pending.length === 0)
+      check(
+        'restart marks the decision as restart',
+        reloaded.state.jobs[jobId].lastPermission?.decidedBy === 'restart' &&
+          reloaded.state.jobs[jobId].lastPermission?.decision === 'cancelled',
+      )
+
+      // 27e. review R2/R3: the panel RPC view must actually carry the card, with
+      // the tool detail the card renders. Keys stay absent while nothing is
+      // pending, so "missing" keeps meaning "no request".
+      seed()
+      const viewBridge = makeBridge()
+      const viewService = new AntigravityBridgeService({ ctx: {}, bridge: viewBridge, config: viewBridge.config })
+      const quiet = await viewService.status({ id: 'agent-a' }, { jobId })
+      check(
+        'view omits pendingPermission/lastPermission when nothing is pending',
+        quiet.ok === true && !('pendingPermission' in quiet.view) && !('lastPermission' in quiet.view),
+        JSON.stringify(Object.keys(quiet.view)),
+      )
+      const longCommand = 'x'.repeat(3000)
+      const builtDetail = normalizePermissionDetail({
+        content: [
+          { type: 'text', text: 'Write a synthetic file' },
+          { type: 'text', text: 'second line' },
+        ],
+        rawInput: { command: longCommand, cwd: 'D:\\work\\demo' },
+        locations: [
+          { path: 'D:\\work\\demo\\a.txt', line: 7 },
+          { path: 'D:\\work\\demo\\b.txt' },
+          { path: `${'y'.repeat(400)}.txt` },
+        ],
+      })
+      check(
+        'ACP builds a bounded tool detail for the card',
+        builtDetail.command.length === 2000 &&
+          builtDetail.cwd === 'D:\\work\\demo' &&
+          builtDetail.locations.length === 3 &&
+          builtDetail.locations[2].path.length === 300,
+        JSON.stringify({ command: builtDetail.command.length, cwd: builtDetail.cwd, locations: builtDetail.locations.map((item) => item.path.length) }),
+      )
+      const detailPromise = viewBridge.handlePermissionRequest({ ...request(), detail: builtDetail })
+      const liveView = await viewService.status({ id: 'agent-a' }, { jobId })
+      check(
+        'panel view exposes the pending permission card',
+        liveView.ok === true && Boolean(liveView.view.pendingPermission?.permissionId),
+        JSON.stringify(liveView.view.pendingPermission ?? null),
+      )
+      check(
+        'pending card carries the command truncated to 2000 chars',
+        liveView.view.pendingPermission?.detail?.command?.length === 2000,
+        String(liveView.view.pendingPermission?.detail?.command?.length),
+      )
+      check(
+        'pending card carries cwd and locations',
+        liveView.view.pendingPermission?.detail?.cwd === 'D:\\work\\demo' &&
+          liveView.view.pendingPermission?.detail?.locations?.[0]?.path === 'D:\\work\\demo\\a.txt' &&
+          liveView.view.pendingPermission?.detail?.locations?.[0]?.line === 7 &&
+          liveView.view.pendingPermission?.detail?.locations?.[1]?.path === 'D:\\work\\demo\\b.txt',
+        JSON.stringify(liveView.view.pendingPermission?.detail ?? null),
+      )
+      check(
+        'the card branch keys exist exactly while the request is pending',
+        'pendingPermission' in liveView.view && !('lastPermission' in liveView.view),
+      )
+      viewBridge.decidePermission({ permissionId: liveView.view.pendingPermission.permissionId, decision: 'rejected' })
+      await detailPromise
+      const afterView = await viewService.status({ id: 'agent-a' }, { jobId })
+      check(
+        'decided request leaves the card and records lastPermission in the view',
+        !('pendingPermission' in afterView.view) && afterView.view.lastPermission?.decidedBy === 'panel',
+        JSON.stringify(afterView.view.lastPermission ?? null),
+      )
+
+      // 27f. review R4: the end of a turn must not leave the card waiting 120s.
+      seed()
+      const endBridge = makeBridge()
+      const ending = endBridge.handlePermissionRequest(request())
+      endBridge.completeJob(endBridge.state.jobs[jobId], { stopReason: 'end_turn', text: 'done' })
+      const ended = await ending
+      check(
+        'ending the turn cancels its pending permission immediately',
+        ended.decision === 'cancelled' && ended.decidedBy === 'turn_end',
+        JSON.stringify(ended),
+      )
+      check(
+        'turn end is audited and leaves no pending record',
+        !endBridge.state.jobs[jobId].pendingPermission &&
+          endBridge.state.jobs[jobId].lastPermission?.decidedBy === 'turn_end' &&
+          endBridge.listPermissions('agent-a').pending.length === 0 &&
+          stressAuditHas(temp, (line) => line.decidedBy === 'turn_end'),
+      )
+
+      // 27g. A finished job must never be offered as a live pending card.
+      seed()
+      const terminalBridge = makeBridge()
+      const orphan = terminalBridge.handlePermissionRequest(request())
+      terminalBridge.state.jobs[jobId].status = 'cancelled'
+      check(
+        'a cancelled job cannot keep a live pending permission',
+        terminalBridge.listPermissions('agent-a').pending.length === 0,
+        String(terminalBridge.listPermissions('agent-a').pending.length),
+      )
+      terminalBridge.cancelPendingPermissions('cancel')
+      await orphan
+    } finally {
+      rmSync(temp, { recursive: true, force: true })
+    }
+  }
+
+  // 28. The model-facing tool surface stays read-only, and the default policy
+  //     keeps the 0.5.7 synchronous behaviour (no card at all).
+  {
+    const harness = new Harness('permission-policy', { configExtras: { permissionPolicy: 'ask', permissionTimeoutMs: 1500 } })
+    try {
+      const tool = harness.tools.get('antigravity_permission')
+      check('antigravity_permission is registered', Boolean(tool))
+      let approveBlocked = false
+      try {
+        await harness.call('antigravity_permission', { action: 'approve' })
+      } catch (error) {
+        approveBlocked = true
+      }
+      check('the model cannot approve through the tool', approveBlocked)
+      const listed = await harness.call('antigravity_permission', { action: 'list' })
+      check('list returns empty pending/recent', Array.isArray(listed.pending) && listed.pending.length === 0 && listed.recent.length === 0)
+      const sent = await harness.call('antigravity_send', { message: 'PERMISSION please' })
+      let pendingView = null
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        pendingView = await harness.call('antigravity_read', { job_id: sent.jobId })
+        if (pendingView.pendingPermission) break
+        await sleep(50)
+      }
+      check(
+        'ask shows a pending card while the request waits',
+        Boolean(pendingView && pendingView.pendingPermission && pendingView.pendingPermission.title),
+        JSON.stringify({
+          status: pendingView?.status,
+          message: pendingView?.message,
+          pending: pendingView?.pendingPermission ?? null,
+        }),
+      )
+      const settled = await settle(harness, sent.jobId)
+      const after = await harness.call('antigravity_read', { job_id: sent.jobId })
+      check(
+        'timeout resolves the job',
+        ['failed', 'replied'].includes(after.status),
+        `${settled.status} ${after.status}`,
+      )
+      check(
+        'the timeout decision is visible on the view',
+        after.lastPermission?.decidedBy === 'timeout',
+        JSON.stringify(after.lastPermission ?? null),
+      )
+      check('no pending permission is left', !after.pendingPermission)
+      const listedAfter = await harness.call('antigravity_list', { limit: 5 })
+      const listedRow = (listedAfter.jobs ?? []).find((item) => item.jobId === sent.jobId)
+      check(
+        'antigravity_list exposes the last permission decision',
+        listedRow?.lastPermission?.decidedBy === 'timeout' && !listedRow?.pendingPermission,
+        JSON.stringify(listedRow?.lastPermission ?? null),
+      )
+    } finally {
+      await harness.close()
+    }
+  }
+
+  {
+    const harness = new Harness('permission-parity')
+    try {
+      const sent = await harness.call('antigravity_send', { message: 'PERMISSION please' })
+      const viewed = await harness.call('antigravity_read', { job_id: sent.jobId })
+      check('policy reject never queues a card', !viewed.pendingPermission)
+      await settle(harness, sent.jobId)
+      const after = await harness.call('antigravity_read', { job_id: sent.jobId })
+      check(
+        'policy reject answers synchronously',
+        after.lastPermission?.decidedBy === 'policy',
+        JSON.stringify(after.lastPermission ?? null),
+      )
+    } finally {
+      await harness.close()
+    }
+  }
+
+  {
+    // Waiting while a permission request is pending must not look like a silent hang.
+    const harness = new Harness('permission-wait', {
+      configExtras: { permissionPolicy: 'ask', permissionTimeoutMs: 0 },
+    })
+    try {
+      const sent = await harness.call('antigravity_send', { message: 'PERMISSION please' })
+      let pendingView = null
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        pendingView = await harness.call('antigravity_read', { job_id: sent.jobId })
+        if (pendingView.pendingPermission) break
+        await sleep(50)
+      }
+      check('wait scenario reaches a pending card', Boolean(pendingView?.pendingPermission))
+      check(
+        'pending count is visible to the agent view',
+        (await harness.call('antigravity_permission', { action: 'list' })).pending.length === 1,
+      )
+      await harness.call('antigravity_cancel', { job_id: sent.jobId })
+      const cancelled = await harness.call('antigravity_read', { job_id: sent.jobId })
+      check(
+        'cancel clears the pending card and records who cancelled',
+        !cancelled.pendingPermission && cancelled.lastPermission?.decidedBy === 'cancel',
+        JSON.stringify(cancelled.lastPermission ?? null),
+      )
+    } finally {
+      await harness.close()
+    }
+  }
+
+  await runLogRotationCases()
+  await runMcpCases()
 }
 
-await main()
-console.log(`\n${checks.filter((item) => item.condition).length}/${checks.length} checks passed`)
-process.exitCode = failures === 0 ? 0 : 1
+/**
+ * 0.6.1: bounded diagnostic log. Rotation must fire by size, keep exactly the
+ * configured number of rolled files, be switchable off (logMaxBytes=0), and a
+ * failing rotation or write must never break the main flow.
+ */
+async function runLogRotationCases() {
+  console.log('\n== log rotation (0.6.1) ==')
+  const dir = mkdtempSync(join(tmpdir(), 'agy-log-'))
+  try {
+    const file = join(dir, 'state.json.log')
+    writeFileSync(file, 'x'.repeat(4096))
+    check('rotation fires once the file is over logMaxBytes', rotateLogIfNeeded(file, 1024, 2) === true)
+    check(
+      'rotation moves the current file to .1 with its bytes intact',
+      !existsSync(file) && statSync(`${file}.1`).size === 4096,
+      `size=${existsSync(`${file}.1`) ? statSync(`${file}.1`).size : 'missing'}`,
+    )
+    for (let index = 0; index < 2; index += 1) {
+      writeFileSync(file, `${index}`.repeat(2048))
+      rotateLogIfNeeded(file, 1024, 2)
+    }
+    check(
+      'rotation keeps exactly logKeep rolled files and no more',
+      existsSync(`${file}.1`) && existsSync(`${file}.2`) && !existsSync(`${file}.3`),
+    )
+
+    const small = join(dir, 'small.log')
+    writeFileSync(small, 'abc')
+    check('a file under the limit is left untouched', rotateLogIfNeeded(small, 1024, 2) === false && existsSync(small))
+
+    const off = join(dir, 'off.log')
+    writeFileSync(off, 'q'.repeat(4096))
+    check(
+      'logMaxBytes=0 disables rotation entirely',
+      rotateLogIfNeeded(off, 0, 2) === false && statSync(off).size === 4096,
+    )
+
+    const zero = join(dir, 'zero.log')
+    writeFileSync(zero, 'q'.repeat(4096))
+    check(
+      'logKeep=0 truncates instead of keeping a rolled copy',
+      rotateLogIfNeeded(zero, 1024, 0) === true && statSync(zero).size === 0 && !existsSync(`${zero}.1`),
+    )
+
+    check(
+      'log rotation defaults are 10 MiB / 3 files',
+      defaultConfig({}).logMaxBytes === 10 * 1024 * 1024 && defaultConfig({}).logKeep === 3,
+    )
+    check(
+      'logMaxBytes accepts 0 (rotation off)',
+      defaultConfig({ logMaxBytes: 0 }).logMaxBytes === 0,
+    )
+    let badMax = ''
+    try {
+      defaultConfig({ logMaxBytes: -1 })
+    } catch (error) {
+      badMax = String(error.message)
+    }
+    check('logMaxBytes rejects negative values', badMax.includes('logMaxBytes must be an integer from 0'), badMax)
+    let badKeep = ''
+    try {
+      defaultConfig({ logKeep: 20 })
+    } catch (error) {
+      badKeep = String(error.message)
+    }
+    check('logKeep rejects values above 9', badKeep.includes('logKeep must be an integer from 0 to 9'), badKeep)
+
+    // Bridge-level: repeated traces stay bounded, and a broken log path is
+    // reported once instead of throwing out of trace().
+    const bridgeDir = mkdtempSync(join(tmpdir(), 'agy-log-bridge-'))
+    try {
+      const stateFile = join(bridgeDir, 'state.json')
+      const bridge = new Bridge(
+        { logger: { warn() {}, info() {}, error() {} }, effect: (fn) => fn() },
+        defaultConfig({
+          agyExecutable: process.execPath,
+          agyArgs: [mockPath],
+          cwd: bridgeDir,
+          stateFile,
+          logMaxBytes: 512,
+          logKeep: 2,
+        }),
+      )
+      for (let index = 0; index < 40; index += 1) bridge.trace(`line ${index} ${'p'.repeat(96)}`)
+      const log = `${stateFile}.log`
+      check(
+        'bridge trace rotates its own log under load',
+        existsSync(`${log}.1`) && existsSync(log) && statSync(log).size <= 512 * 2,
+        `size=${existsSync(log) ? statSync(log).size : 'missing'}`,
+      )
+      rmSync(log, { force: true })
+      mkdirSync(log)
+      let threw = ''
+      try {
+        bridge.trace('this write cannot succeed')
+      } catch (error) {
+        threw = String(error?.message ?? error)
+      }
+      check('a failing log write is swallowed, never thrown to the caller', threw === '', threw)
+      bridge.dispose()
+    } finally {
+      rmSync(bridgeDir, { recursive: true, force: true })
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Minimal MCP stdio client for the offline handshake cases: one JSON-RPC
+ * message per line, replies matched by id.
+ */
+async function mcpSession(command, { env = {}, messages = [] } = {}) {
+  const { spawn } = await import('node:child_process')
+  const child = spawn(command.executable, command.args, {
+    cwd: command.cwd,
+    env: { ...process.env, ...env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  })
+  const replies = []
+  const stderr = []
+  let buffer = ''
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk
+    let index = buffer.indexOf('\n')
+    while (index >= 0) {
+      const line = buffer.slice(0, index).trim()
+      buffer = buffer.slice(index + 1)
+      if (line !== '') replies.push(JSON.parse(line))
+      index = buffer.indexOf('\n')
+    }
+  })
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', (chunk) => stderr.push(chunk))
+  const closed = new Promise((resolve) => child.on('exit', (code) => resolve(code)))
+  for (const message of messages) child.stdin.write(`${JSON.stringify(message)}\n`)
+  child.stdin.end()
+  const code = await Promise.race([closed, sleep(4000).then(() => 'timeout')])
+  if (code === 'timeout') child.kill()
+  return { replies, stderr: stderr.join(''), code, byId: (id) => replies.find((item) => item.id === id) }
+}
+
+async function runMcpCases() {
+  {
+    // 29. MCP bridge (0.6.0): config validation, verbatim injection into
+    // session/new|resume|load, and the bundled read-only stdio server.
+    const serverPath = join(here, '..', 'lib', 'mcp-server.mjs')
+    const validServer = {
+      name: 'bridge-status',
+      command: process.execPath,
+      args: [serverPath],
+      env: [{ name: 'DSH_AGY_BRIDGE_STATE', value: '%STATE%' }],
+    }
+    const expectThrows = (label, raw, pattern) => {
+      try {
+        normalizeMcpServers(raw)
+        check(label, false, '未抛错')
+      } catch (error) {
+        check(label, new RegExp(pattern).test(String(error?.message ?? '')), String(error?.message ?? ''))
+      }
+    }
+    check(
+      'mcp defaults stay an empty array',
+      JSON.stringify(defaultConfig({ agyExecutable: process.execPath, agyArgs: ['acp'], cwd: here }).mcpServers) === '[]',
+    )
+    expectThrows('mcpServers must be an array', {}, '必须是数组')
+    expectThrows('mcp name pattern is enforced', [{ ...validServer, name: 'bad name!' }], 'name 必须匹配')
+    expectThrows('mcp command must be absolute', [{ ...validServer, command: 'node.exe' }], '绝对路径')
+    expectThrows('mcp duplicate names are rejected', [validServer, validServer], '重复')
+    expectThrows(
+      'mcp env names outside DSH_AGY_BRIDGE_* are rejected',
+      [{ ...validServer, env: [{ name: 'PATH', value: '/x' }] }],
+      'DSH_AGY_BRIDGE_',
+    )
+    expectThrows(
+      'mcp env values must be strings',
+      [{ ...validServer, env: [{ name: 'DSH_AGY_BRIDGE_X', value: 1 }] }],
+      'value 必须是字符串',
+    )
+    expectThrows(
+      'mcp env references to undefined host variables fail loudly',
+      [{ ...validServer, env: [{ name: 'DSH_AGY_BRIDGE_X', value: '${NOPE_NOT_SET}' }] }],
+      '未定义的宿主环境变量 NOPE_NOT_SET',
+    )
+    expectThrows('mcp cwd must be absolute when present', [{ ...validServer, cwd: 'rel' }], 'cwd 必须是绝对路径')
+    process.env.DSH_AGY_BRIDGE_HOST_DIR = 'D:/host-dir'
+    const expanded = normalizeMcpServers([
+      { ...validServer, env: [{ name: 'DSH_AGY_BRIDGE_STATE', value: '${DSH_AGY_BRIDGE_HOST_DIR}/state.json' }] },
+    ])
+    check(
+      'mcp env values expand host variables without echoing them',
+      expanded[0].env[0].value === 'D:/host-dir/state.json',
+      expanded[0].env[0].value,
+    )
+    check('mcp normalization keeps the ACP stdio shape', Array.isArray(expanded[0].env) && typeof expanded[0].args[0] === 'string')
+
+    // Injection: the mock records session/new params, so this proves the exact
+    // payload the CLI receives (deep-equal, not just "non-empty").
+    const configured = new Harness('mcp-inject', {
+      configExtras: {
+        mcpServers: [{ name: 'bridge-status', command: process.execPath, args: [serverPath], env: [] }],
+        mcpScope: 'agent-a',
+      },
+    })
+    try {
+      const sent = await configured.call('antigravity_send', { message: 'MCP hello' })
+      await settle(configured, sent.jobId)
+      const sessionNew = configured.events().find((event) => event.event === 'session_new')
+      check(
+        'session/new receives the configured mcpServers verbatim',
+        JSON.stringify(sessionNew?.params?.mcpServers) ===
+          JSON.stringify([{ name: 'bridge-status', command: process.execPath, args: [serverPath], env: [] }]),
+        JSON.stringify(sessionNew?.params?.mcpServers ?? null),
+      )
+      const cfg = await configured.call('antigravity_config', {})
+      check('antigravity_config reports the injected servers', cfg.mcp?.count === 1 && cfg.mcp.servers[0].name === 'bridge-status')
+      check('antigravity_config reports the scope', cfg.mcp?.scopeConfigured === true && cfg.mcp.scope === 'agent-a')
+    } finally {
+      await configured.close()
+    }
+
+    const plain = new Harness('mcp-parity')
+    try {
+      const sent = await plain.call('antigravity_send', { message: 'MCP parity' })
+      await settle(plain, sent.jobId)
+      const sessionNew = plain.events().find((event) => event.event === 'session_new')
+      check(
+        'default mcpServers stays an empty array in session/new',
+        Array.isArray(sessionNew?.params?.mcpServers) && sessionNew.params.mcpServers.length === 0,
+      )
+      const cfg = await plain.call('antigravity_config', {})
+      check('antigravity_config reports no MCP injection by default', cfg.mcp?.count === 0)
+      check('antigravity_config warns the MCP server is not started', /未配置/.test(String(cfg.markdown)))
+    } finally {
+      await plain.close()
+    }
+
+    // Bundled read-only MCP server: handshake, allowlist, scope, structured errors.
+    const mcpTemp = mkdtempSync(join(tmpdir(), 'ag-bridge-mcp-'))
+    const mcpState = join(mcpTemp, 'state.json')
+    writeFileSync(
+      mcpState,
+      JSON.stringify({
+        version: 3,
+        jobs: {
+          'job-a': { jobId: 'job-a', ownerAgentId: 'agent-a', status: 'replied', title: 'A', reply: 'secret-a', createdAt: 'c1', updatedAt: 'u1' },
+          'job-b': { jobId: 'job-b', ownerAgentId: 'agent-b', status: 'running', title: 'B', reply: 'secret-b', createdAt: 'c2', updatedAt: 'u2' },
+        },
+      }),
+      'utf8',
+    )
+    const mcpCmd = { executable: process.execPath, args: [serverPath], cwd: mcpTemp }
+    const fullAllow = 'bridge_status,bridge_list_jobs,bridge_read_job,bridge_relay_brief'
+    try {
+      const session = await mcpSession(mcpCmd, {
+        env: { DSH_AGY_BRIDGE_STATE: mcpState, DSH_AGY_BRIDGE_MCP_SCOPE: 'agent-a', DSH_AGY_BRIDGE_MCP_TOOLS: fullAllow },
+        messages: [
+          { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } },
+          { jsonrpc: '2.0', method: 'notifications/initialized' },
+          { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+          { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'bridge_status', arguments: {} } },
+          { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'bridge_list_jobs', arguments: {} } },
+          { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'bridge_read_job', arguments: { jobId: 'job-b', includeReply: true } } },
+          { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'bridge_read_job', arguments: { jobId: 'job-a', includeReply: true } } },
+          { jsonrpc: '2.0', id: 7, method: 'no/such/method' },
+        ],
+      })
+      check('mcp server negotiated the client protocol version', session.byId(1)?.result?.protocolVersion === '2024-11-05')
+      check(
+        'mcp server advertises its identity and tools capability',
+        session.byId(1)?.result?.serverInfo?.name === '@pordlm/dsh-antigravity-bridge-mcp' &&
+          session.byId(1)?.result?.capabilities?.tools?.listChanged === false,
+      )
+      check('mcp tools/list exposes exactly the allowlisted tools', session.byId(2)?.result?.tools?.length === 4)
+      const status = session.byId(3)?.result?.structuredContent
+      check('mcp bridge_status is aggregate-only and read-only', status?.ok === true && status.jobs.total === 2 && status.jobs.byStatus.replied === 1)
+      const listed = session.byId(4)?.result?.structuredContent
+      check(
+        'mcp bridge_list_jobs filters by deployment scope',
+        listed?.ok === true && listed.jobs.length === 1 && listed.jobs[0].jobId === 'job-a',
+        JSON.stringify(listed ?? null),
+      )
+      const foreign = session.byId(5)?.result
+      check(
+        'mcp bridge_read_job refuses a foreign owner with a structured error',
+        foreign?.isError === true && foreign.structuredContent.code === 'not_owner',
+        JSON.stringify(foreign?.structuredContent ?? null),
+      )
+      const own = session.byId(6)?.result?.structuredContent
+      check('mcp bridge_read_job returns the scoped job and reply', own?.ok === true && own.job.reply === 'secret-a')
+      check('mcp unknown method returns -32601', session.byId(7)?.error?.code === -32601)
+      check('mcp server exits 0 on stdin EOF', session.code === 0, String(session.code))
+      const acpSource = readFileSync(join(here, '..', 'lib', 'acp.js'), 'utf8')
+      check(
+        'session/new, session/resume and session/load all inject from the same source',
+        (acpSource.match(/mcpServers: this\.mcpServersParam\(\)/g) ?? []).length === 3,
+        String((acpSource.match(/mcpServers: this\.mcpServersParam\(\)/g) ?? []).length),
+      )
+      check('no hardcoded empty mcpServers array is left in the ACP client', !/mcpServers: \[\]/.test(acpSource))
+
+      const fallback = await mcpSession(mcpCmd, {
+        env: { DSH_AGY_BRIDGE_STATE: mcpState, DSH_AGY_BRIDGE_MCP_SCOPE: 'agent-a', DSH_AGY_BRIDGE_MCP_TOOLS: fullAllow },
+        messages: [{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '1999-01-01' } }],
+      })
+      check(
+        'mcp initialize never blindly echoes an unknown protocol version',
+        fallback.byId(1)?.result?.protocolVersion === '2025-06-18',
+        String(fallback.byId(1)?.result?.protocolVersion),
+      )
+
+      const denied = await mcpSession(mcpCmd, {
+        env: { DSH_AGY_BRIDGE_STATE: mcpState },
+        messages: [
+          { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+          { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+          { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'bridge_list_jobs', arguments: {} } },
+        ],
+      })
+      check(
+        'mcp defaults to the aggregate-only allowlist',
+        JSON.stringify(denied.byId(2)?.result?.tools?.map((tool) => tool.name)) ===
+          JSON.stringify(['bridge_status', 'bridge_relay_brief']),
+      )
+      check(
+        'mcp job tools are denied by default (fail-closed)',
+        denied.byId(3)?.result?.isError === true && denied.byId(3).result.structuredContent.code === 'tool_disabled',
+      )
+
+      const corrupt = await mcpSession({ ...mcpCmd }, {
+        env: { DSH_AGY_BRIDGE_STATE: join(mcpTemp, 'missing.json') },
+        messages: [
+          { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+          { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'bridge_status', arguments: {} } },
+        ],
+      })
+      check(
+        'mcp bridge_status reports state_unavailable instead of crashing',
+        corrupt.byId(2)?.result?.structuredContent?.code === 'state_unavailable',
+      )
+    } finally {
+      rmSync(mcpTemp, { recursive: true, force: true })
+      delete process.env.DSH_AGY_BRIDGE_HOST_DIR
+    }
+  }
+}
+
+function stressAuditHas(dir, predicate) {
+  try {
+    const lines = readFileSync(join(dir, 'permission-audit.jsonl'), 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+    return lines.some(predicate)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * A deliberately conflict-prone fake ACP agent used only by case 36.
+ *
+ * It models what the real CLI does with one shared SQLite state directory: two
+ * live processes that both run `session/new` against the same directory fail.
+ * With one directory per instance the same calls succeed, which is exactly the
+ * behaviour 0.6.0 promises and 0.5.7 could not.
+ */
+async function runFakeSharedAcp() {
+  const argValue = (name, fallback = '') => {
+    const eq = process.argv.find((item) => item.startsWith(`--${name}=`))
+    if (eq) return eq.slice(`--${name}=`.length)
+    const at = process.argv.indexOf(`--${name}`)
+    return at >= 0 && process.argv[at + 1] && !process.argv[at + 1].startsWith('--') ? process.argv[at + 1] : fallback
+  }
+  const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`)
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const dataDir = argValue('gemini-dir', '') || argValue('data', '')
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+  for await (const line of rl) {
+    const trimmed = line.trim()
+    if (trimmed === '') continue
+    let message
+    try {
+      message = JSON.parse(trimmed)
+    } catch {
+      continue
+    }
+    if (message.method === 'initialize') {
+      send({
+        jsonrpc: '2.0',
+        id: message.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { resume: {} },
+            promptCapabilities: { image: true, audio: false, embeddedContext: true },
+          },
+          authMethods: [],
+        },
+      })
+      continue
+    }
+    if (message.method === 'session/new') {
+      mkdirSync(dataDir, { recursive: true })
+      const claims = join(dataDir, 'session-new.jsonl')
+      appendFileSync(claims, `${JSON.stringify({ pid: process.pid, at: Date.now() })}\n`)
+      await sleep(250)
+      const strangers = readFileSync(claims, 'utf8')
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((item) => JSON.parse(item))
+        .filter((item) => item.pid !== process.pid && alive(item.pid))
+      if (strangers.length > 0) {
+        send({
+          jsonrpc: '2.0',
+          id: message.id,
+          error: { code: -32603, message: 'Internal error', data: { reason: 'shared-data-dir-contention' } },
+        })
+        continue
+      }
+      send({ jsonrpc: '2.0', id: message.id, result: { sessionId: `acp-${process.pid}-${Date.now()}`, configOptions: [] } })
+      continue
+    }
+    if (message.id !== undefined) {
+      send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: `Method not found: ${message.method}` } })
+    }
+  }
+}
+
+if (process.argv.includes('--fake-shared-acp')) {
+  await runFakeSharedAcp()
+} else {
+  await main()
+  console.log(`\n${checks.filter((item) => item.condition).length}/${checks.length} checks passed`)
+  process.exitCode = failures === 0 ? 0 : 1
+}

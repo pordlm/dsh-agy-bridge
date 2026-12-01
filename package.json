@@ -1,21 +1,39 @@
 {
-  "name": "dsh-agy-bridge",
-  "version": "0.5.7",
+  "name": "@pordlm/dsh-antigravity-bridge",
+  "version": "0.6.1",
   "private": false,
   "type": "module",
-  "description": "Dual-channel Antigravity bridge for DeepSeek Harness: task tools, a Web panel with DSH session attachments, and an independent native agy ACP model provider (no Google upstream proxy).",
+  "description": "Antigravity Bridge for DeepSeek Harness: let a local Antigravity (agy) agent work for DSH with interactive permission cards, headless one-shot runs, an MCP bridge, and an independent native agy model provider (no Google upstream proxy).",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "antigravity",
+    "agy",
+    "acp",
+    "agent",
+    "mcp",
+    "headless"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/pordlm/dsh-agy-bridge.git"
+    "url": "git+https://github.com/pordlm/dsh-antigravity-bridge.git"
   },
-  "homepage": "https://github.com/pordlm/dsh-agy-bridge#readme",
+  "homepage": "https://github.com/pordlm/dsh-antigravity-bridge#readme",
   "bugs": {
-    "url": "https://github.com/pordlm/dsh-agy-bridge/issues"
+    "url": "https://github.com/pordlm/dsh-antigravity-bridge/issues"
   },
   "engines": {
     "node": ">=22",
     "dsh": ">=0.2.0-0 || >=0.2.1-0 || >=0.2.2-0 || >=0.3.0-0"
+  },
+  "scripts": {
+    "build-client": "node scripts/build-client.mjs",
+    "build-client:check": "node scripts/build-client.mjs --check",
+    "isolation-test": "node scripts/offline-test.mjs",
+    "headless-test": "node scripts/headless-test.mjs",
+    "mcp-server": "node lib/mcp-server.mjs"
   },
   "exports": {
     ".": "./lib/index.js",
@@ -26,7 +44,8 @@
     "./preset/tool-scope": "./preset/tool-scope.js",
     "./remote": "./lib/web-remote.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
   },
   "files": [
     "lib/**/*.js",

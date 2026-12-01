@@ -25,7 +25,7 @@ export function presetDefinition(config = {}) {
       typeof config.description === 'string' && config.description !== ''
         ? config.description
         : PRESET_DESCRIPTION,
-    plugins: [{ name: 'dsh-agy-bridge/preset/tool-scope' }],
+    plugins: [{ name: '@pordlm/dsh-antigravity-bridge/preset/tool-scope' }],
   }
 }
 

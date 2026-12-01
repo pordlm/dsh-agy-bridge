@@ -33,6 +33,11 @@ const REQUIRED_TOOLS = [
   'antigravity_wait',
   'antigravity_read',
   'antigravity_list',
+  'antigravity_permission',
+  'antigravity_run',
+  'antigravity_relay_brief',
+  'antigravity_reset_session',
+  'antigravity_desktop_pin',
 ]
 
 function deepCopy(value) {
@@ -467,6 +472,22 @@ export async function runOutputCheck(options = {}) {
     }
     checkOutput('antigravity_list', listTool.output.schema, listOut)
 
+    // 9b. permission (read-only; no pending requests in this harness)
+    const permissionTool = harness.tools.get('antigravity_permission')
+    const permissionOut = await permissionTool.execute({ action: 'list' }, exec)
+    assertCond('permission pending is empty', Array.isArray(permissionOut.pending) && permissionOut.pending.length === 0)
+    assertCond('permission recent is empty', Array.isArray(permissionOut.recent) && permissionOut.recent.length === 0)
+    checkOutput('antigravity_permission', permissionTool.output.schema, permissionOut)
+
+    // 9c. headless run, dry-run only: renders argv/stdin without spawning anything.
+    const runTool = harness.tools.get('antigravity_run')
+    const runOut = await runTool.execute({ message: 'hello headless', dry_run: true, timeout_sec: 30 }, exec)
+    assertCond('run dry-run is flagged', runOut.dryRun === true)
+    assertCond('run dry-run has argv', Array.isArray(runOut.argv) && runOut.argv.some((entry) => String(entry).startsWith('--print=')))
+    assertCond('run dry-run has no job', runOut.ok === undefined || runOut.ok === true)
+    assertCond('run markdown mentions dry run', /dry-run|试运行|dry run/i.test(runOut.markdown))
+    checkOutput('antigravity_run', runTool.output.schema, runOut)
+
     // 10. config desktop (disabled)
     const cfgDeskOff = await configTool.execute({ transport: 'desktop' }, exec)
     assertCond('config desktop off sessionId', cfgDeskOff.sessionId === '')
@@ -513,6 +534,34 @@ export async function runOutputCheck(options = {}) {
     } finally {
       await harness2.dispose()
     }
+
+    // 12. relay brief (static, never creates a job)
+    const relayTool = harness.tools.get('antigravity_relay_brief')
+    const relayOut = await relayTool.execute({ role: 'implement' }, exec)
+    assertCond(
+      'relay brief markdown',
+      typeof relayOut?.markdown === 'string' && relayOut.markdown.length > 0,
+    )
+    checkOutput('antigravity_relay_brief', relayTool.output.schema, relayOut)
+
+    // 13. desktop pin status (read-only probe; works with desktop disabled)
+    const pinTool = harness.tools.get('antigravity_desktop_pin')
+    const pinOut = await pinTool.execute({ action: 'status' }, exec)
+    assertCond('desktop pin status markdown', typeof pinOut?.markdown === 'string' && pinOut.markdown.length > 0)
+    assertCond('desktop pin status enabled boolean', typeof pinOut?.enabled === 'boolean')
+    assertCond('desktop pin status pinned boolean', typeof pinOut?.pinned === 'boolean')
+    checkOutput('antigravity_desktop_pin', pinTool.output.schema, pinOut)
+
+    // 14. reset session (native adapter disabled in this harness -> explicit no-op result)
+    const resetTool = harness.tools.get('antigravity_reset_session')
+    const resetOut = await resetTool.execute({}, exec)
+    assertCond('reset session id', resetOut?.sessionId === 'sess-output-check', String(resetOut?.sessionId))
+    assertCond(
+      'reset session next turn behaviour',
+      resetOut?.nextTurnBehavior === 'rebaseline_new_session',
+      String(resetOut?.nextTurnBehavior),
+    )
+    checkOutput('antigravity_reset_session', resetTool.output.schema, resetOut)
 
     // Negative control (6/6 must be rejected by validateJsonSchemaValue)
     let negRejected = 0
