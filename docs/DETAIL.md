@@ -31,7 +31,8 @@ Google 上游模型接口，也不读取登录凭据。
    `refusal`、`max_tokens`、`cancelled`、空回复、未知 stopReason 都是失败，不唤醒。
 7. **投递**：`replied` 后只通过 job 的固定 owner Agent 调用一次 `followup`。
    `wait` 进行中会抑制自动唤醒；`wait` 超时只返回 `wait_timeout`，不改变 job
-   状态，之后仍可用 job_id 读取或再次等待。投递成功/未知不会重复唤醒。同一
+   状态，之后仍可用 job_id 读取或再次等待。投递成功不会重复唤醒；投递结果未知时会重投，
+   最多 3 次、可能重复唤醒同一回复；绝不重发 ACP session/prompt、绝不重跑 job。同一
    job 的并发等待者按计数抑制唤醒，最后一个等待者退出前不会提前唤醒。
 8. **取消**：`antigravity_cancel` 先校验 job owner，再对在途 ACP prompt 发送
    `session/cancel`，短暂等待实际的 `session/prompt` 响应；状态由返回的
@@ -59,7 +60,7 @@ Google 上游模型接口，也不读取登录凭据。
 
 - `creating`/`resuming`/`configuring` → `not_sent`（prompt 尚未发出）；
 - `prompting` 或 `accepted` → `acceptance_unknown`（保留 lock）；
-- `wakeState: "delivering"` → `delivery_unknown`，不会再次唤醒；
+- `wakeState: "delivering"` → `delivery_unknown`（投递结果未知时会重投，最多 3 次、可能重复唤醒同一回复；绝不重发 ACP session/prompt、绝不重跑 job）；
 - 旧版本桌面通道的 job → `failed/legacy_state`，不迁移、不重发。
 
 ## 桌面备用通道（显式）
@@ -174,8 +175,8 @@ native 写入磁盘 marker 读回值保存在 `results/round2-live-probe.json`�
 
 ## Web 面板与附件 receipt
 
-`client/index.js` 是 DSH Web 客户端 bundle，注册在
-`conversation.composer.dock`。Host 侧 `lib/web-remote.js` 用
+`client/index.js` 是 DSH Web 客户端 bundle，注册在会话侧栏 slot
+`sidebar.panellist`（0.6.2 起不再注册常驻 `conversation.composer.dock`：权限审批走 turn 内原生审批卡，无 turn 时退回最小文本提示）。Host 侧 `lib/web-remote.js` 用
 `ctx.reflect.provide('antigravityBridge', service)` 暴露类型化方法
 `capabilities`/`dispatch`/`status`/`reply`/`cancel`；这些方法都从 `agent` 取
 owner，复用同一个 `Bridge`，因此面板和工具共享 owner、lock、job、附件校验、
@@ -255,7 +256,14 @@ profile 的启用/重载由队长部署；实现阶段只做构建与离线挂�
 - **失败语义**：轮转抛错 → 写一次 stderr（`日志轮转失败（cause），继续写当前文件。`）后继续追加；`appendFileSync` 抛错 → 写一次 stderr（`写诊断日志失败（cause），本次已跳过。`）。每进程只提示一次（`this.logWarned`），避免日志风暴，且**绝不把异常抛给派发/唤醒调用方**。
 - **验证**：`scripts/offline-test.mjs` 的 «log rotation (0.6.1)» 一节覆盖触发、保留数量、`0` 关闭、`logKeep=0` 截断、非法值拒绝、Bridge 自身轮转与写失败不抛。
 
-### 权限卡片（0.6.0，`permissionPolicy: 'ask'`）
+### 权限审批（0.6.0 `ask`；0.6.2 原生审批优先）
+
+- **主路径（0.6.2）**：阻塞型工具（`antigravity_send` / `antigravity_wait` / `antigravity_read`）在返回前检查 `bridge.view(job).pendingPermission`，有则在当前 turn 内调用 `ctx.approval.request({ agent, toolName: 'antigravity_permission', reason: 'Antigravity 请求执行：<摘要>', signal })`。`allowed-once` → `decidePermission({ decision:'approved', decidedBy:'native-approval' })`（选 `allow_once` 选项）；`rejected` → `reject_once`；`cancelled`/`unavailable`/服务缺失/抛错（含 `approval.request() outside an open turn`）→ **不写决策**，只在 markdown 追加 `待审：<摘要>（可用 antigravity_permission list 查看；在审批 UI 允许后继续）`。决策方法 `decidePermission` 只接受 `decidedBy` 为 `'native-approval'` 或 `'panel'`，并有 `permission_not_pending` 幂等短路。
+- **为什么不做常驻 UI**：`approval.request()` 要求 agent turn 打开；turn 外只能兜底文本，因此常驻 composer dock 被放弃（0.6.2 改向）。
+- **自动审批**：`job.permissionAuto = { all, kinds }`（会话级，存 job 记录）；`handlePermissionRequest` 命中 `all` 或同类 `kinds` 时**不经过审批 UI**，直接返回 `{ decision:'approved', decidedBy:'auto', optionId:<allow*> }` 并写 `lastPermission`+审计。`decidePermission({ scope:'kind'|'all' })` 在批准时把该 kind / 全会话加进 `permissionAuto`（`permission_scope_invalid` 校验非法 scope）。
+- **RPC**：面板/Host 侧只读接口 `permissionList({ sessionId })` 与开关 `permissionAuto({ sessionId, enabled })`；模型工具仍只有 `antigravity_permission list`，跨 owner `not_owner`。
+
+### 权限队列与审计（0.6.0 起）
 
 - **状态机**：`session/request_permission` → `Bridge.handlePermissionRequest` 以 `sessionId` 定位 job（`jobForSession`）→ 生成 `permissionId` 并写 `job.pendingPermission`（`title` / `toolCallId` / `kind` / `options` / `requestedAt` / `expiresAt`）→ 返回 Promise 给 ACP 客户端；`decidePermission`（面板 RPC `permissionRespond`）或超时/取消/重启调用 `finishPermission` 收尾，写 `job.lastPermission` 与审计。无 job 时立即 `rejected`（`decidedBy='no_job'`）；同 job 已有 pending 时新请求立即 `rejected`（`decidedBy='busy_pending'`）。
 - **授权边界（DSH user-actions.md:11）**：模型侧只有只读工具 `antigravity_permission`（`action='list'`，schema 不接受 approve/reject/allow_always）；决策入口只有面板 RPC `permissionRespond`（owner 校验，跨 owner `not_owner`）。`acpPermissionPolicy` 仍只允许 `reject|allow_once`，模型路由永不出卡片。

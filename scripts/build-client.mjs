@@ -204,6 +204,12 @@ const MODULE_WRAPPERS = {
   panel: { rel: PANEL_REL, api: 'panelApi' },
 }
 
+/** Relative specifier -> the bundle-local API object it resolves to. */
+const MODULE_IMPORT_TARGETS = {
+  './locale.js': 'localeApi',
+  './panel.js': 'panelApi',
+}
+
 /** Named imports always come from the locale module, whichever module embeds them. */
 const LOCALE_MODULE_API = 'localeApi'
 
@@ -260,8 +266,9 @@ function transformModule(source, { rel, api, exportNames }) {
     if (importMatch) {
       const clause = importMatch[1]
       const specifier = importMatch[2]
-      if (specifier !== './locale.js') {
-        fail(`${rel}:${at}: only \`import { ... } from './locale.js'\` is supported, got '${specifier}'`)
+      const target = MODULE_IMPORT_TARGETS[specifier]
+      if (!target) {
+        fail(`${rel}:${at}: only named imports from ${Object.keys(MODULE_IMPORT_TARGETS).join(' / ')} are supported, got '${specifier}'`)
       }
       const named = /^\{([^}]*)\}$/.exec(clause.trim())
       if (!named) {
@@ -274,7 +281,7 @@ function transformModule(source, { rel, api, exportNames }) {
         const parts = spec.split(/\s+as\s+/)
         const imported = parts[0].trim()
         const local = (parts[1] || imported).trim()
-        bindings.push(`var ${local} = ${LOCALE_MODULE_API}.${imported};`)
+        bindings.push(`var ${local} = ${target}.${imported};`)
       }
       if (bindings.length === 0) fail(`${rel}:${at}: empty import list`)
       out.push(bindings.join(' '))
@@ -324,7 +331,7 @@ function transformModule(source, { rel, api, exportNames }) {
 function buildBundle({ packageName, localeSource, panelSource, remoteInfo }) {
   const localeBody = transformModule(localeSource, { ...MODULE_WRAPPERS.locale, exportNames: LOCALE_API_NAMES })
   const panelBody = transformModule(panelSource, { ...MODULE_WRAPPERS.panel, exportNames: PANEL_API_NAMES })
-
+  
   if (!remoteInfo || !Array.isArray(remoteInfo.descriptors)) {
     fail(`${REMOTE_REL}: createRemoteInfo() did not return a descriptors array`)
   }

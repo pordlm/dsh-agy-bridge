@@ -5,6 +5,53 @@ All notable changes to `@pordlm/dsh-antigravity-bridge` will be documented in th
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.5] - 2026-12-02
+
+### Fixed
+
+- **全局权限 RPC 被 Typert SRC 描述符要求 `agentId`**：`permissionList` / `permissionRespond` 的**签名去掉 `agent` 形参**（只保留 `request`）。Typert 网关按形参名推断 SRC 描述符，带 `agent` 会让 0.6.4 的全局方法在网关侧重新要求 `agentId`，面板在「未选择 DSH 会话」时又退回 `request_failed`。`permissionAuto` 仍保留 `(agent, request)`（会话级开关，只由面板在选定会话后调用）。新增回归：读取方法源码字符串断言这两个方法的形参里不出现 `agent`、而 `permissionAuto` 仍含 `agent`，避免以后被 SRC 推断再咬。
+- **`requireOwner` 在无调用方身份时 fail-closed**：面板路径没有 agent 身份，传 `requireOwner: true` 的请求一律按 `not_owner` 拒绝（返回体带 `ownerAgentId`），不会因为「无法比较」而放行。
+- **决策审计补 `scope` 与 `callerAgentId`**：`permission-audit.jsonl` 的每条决策现在记录本次授权范围（`once` / `kind` / `all`；自动审批记为命中的 `all`/`kind`）与调用方（面板路径写空字符串而不是缺字段），`decidedBy='panel'` + `ownerAgentId`/`conversationId` 不变。
+- **补 10 个面板中文文案**：`desktop.detect` / `desktop.detecting` / `desktop.detectDisabled` / `desktop.detectNone` / `desktop.detectFound` / `desktop.detectFailed`、`permission.approveOnce`、`sidebar.chooseSession`、`nativeActivity.localDerivedNote` / `nativeActivity.truncated`（中英各 10 条，`client/index.js` 已用 `node scripts/build-client.mjs` 重新生成）。
+- **唤醒等待者永不回来的 owner 时不再无限轮询**：`wakeOnce` 的 `!live` 分支原先只把 job 留在 `wakeState='pending'` 并每 `pollMs` 重试一次（实测两个 11 月遗留 job 各累积 12–14 万次尝试，并在每次尝试时重写 9 MB 的 `state.json`）。现在累计 75 次轮询（默认 `pollMs=4000` 约 5 分钟）后置 `wakeState='failed'`、写 `lastInterrupt.code='AGY_WAKE_AGENT_NOT_LIVE'` 并停止重试；回复仍可用 `antigravity_read` 按 jobId 读取。新增 `wake-member-test` 回归用例（75 次后停止、之后 5 次不再增长、落盘一致）。
+- **心跳只处理真正欠唤醒的 job**：`tick()` 原先对每个 `replied` job 都调一次 `maybeWake`，已投递/已抑制的 job 每 4 秒各写一行 `wake-rejected … already_triggered`（`state.json.log` 约 34 MB/h 的主要来源）。现在只处理 `wakeState === 'pending'` 的 job；实测重载后 12 秒内日志增量为 0 字节、`state.json` 不再被每轮重写。
+
+### Changed
+
+- 未改动 `permissionPolicy` 默认值、工具面（仍 11 个，模型侧仍只有 `antigravity_permission` 的 `action='list'`）与 `permissionAuto` 的 agent 作用域。
+## [0.6.4] - 2026-12-02
+
+### Fixed
+
+- 侧栏面板在**未选择任何 DSH 会话**时调用 `permissionList`/`permissionRespond` 返回 `request_failed`：这两个 RPC 之前生成的描述符仍是 agent 作用域（`scope:{context:'agent',wire:'agentId'}` + 参数含 `lookup:'agent'`），Host 解析不到 agent 时在进入方法体前就失败。现在它们是**全局 RPC**（无 agent 绑定，参数只剩 `request`），面板无会话绑定时也能取到真实待审条数并完成决策；方法签名仍为 `(agent, request)`，对空 agent 容忍（`callerAgentId` 为空字符串）。
+- 决策审计继续记录 `decidedBy='panel'` 与 `ownerAgentId`/`conversationId`；`permissionAuto` 保持 agent 作用域（只由面板在选定会话时调用，模型侧仍不可达）。
+
+## [0.6.3] - 2026-12-02
+
+### Changed
+
+- 侧栏 Antigravity 面板的**待审列表改为全局**：打开即调用 `permissionList`（不带 `sessionId`），不再依赖 `useSessions` 是否返回会话；即使会话下拉只有「—」，待审卡片照常显示，并新增「暂无可用会话」提示而不遮挡列表。
+- 待审卡片显示 `permissionId`、标题/命令摘要、`createdAt`/`expiresAt`、**DSH 会话 id** 与 **ACP conversationId**（缺失显示 `—`），并提供「允许一次 / 允许同类 / 允许全部 / 拒绝」四个按钮。
+- `permissionRespond` 允许人类面板跨 owner 决策（审计记录 `decidedBy='panel'` 与 owner/conversation），仅在显式传 `requireOwner: true` 时保持「跨 owner 一律拒绝」；`pendingCount` 与全局列表一致。
+
+## [0.6.2] - 2026-12-02
+
+### Changed
+- **权限审批改为原生审批优先**：阻塞型工具（`antigravity_send` / `antigravity_wait` / `antigravity_read`）在 turn 内通过 `ctx.approval.request()` 让 DSH 自带审批 UI 决策，`lastPermission.decidedBy='native-approval'`；turn 外或审批服务缺失时只输出「待审：…」提示行。取消常驻 composer dock 方案（t22 改向）。
+- 会话级自动审批改为桥侧直接 `allow_once`（`decidedBy='auto'`），不再依赖面板 RPC。
+- 新增只读 RPC `permissionList` / `permissionAuto`（面板/Host 用，模型不可达）与可选的 `scope`（once/kind/all）决策扩展。
+
+- **唤醒投递失败可自愈（0.6.2）**：唤醒投递失败后按 5s → 20s → 60s 指数退避自动重试，最多 3 次（`wakeAttempts`），成功时 `wakeDeliveredVia='retry'`；未送达的唤醒落盘为 `pendingWake`（`jobId`/`attempts`/`nextAt`/`lastError`），插件重启或下一轮 tick 补投一次，成功后清除；三次仍失败停在 `wakeState='failed'`（`lastInterrupt` 保留原始原因）。重试只重投已缓存的回复文本，**绝不重发 ACP session/prompt、绝不重跑 job**。`antigravity_read` 显示重试次数/待补投计划/最近错误，`antigravity_list` 支持 `wake_failed: true` 筛出唤醒失败的 job。
+
+### Fixed
+- `antigravity_cancel` 输出 schema 缺 `permissions[].decidedBy` / `optionId`，真机报 `value.permissions[0].decidedBy is not a declared property`；read/wait/list/cancel 四个 schema 已与真实写入形状对齐（含 `pendingPermission.detail`）。
+- **人机边界修复（t31）**：
+  - `antigravity_wait` / `antigravity_send(wait=true)` 在轮询循环内每约 1s 即时触发 `applyNativeApproval`，不等 `wait` 返回才审批导致 `permissionTimeoutMs` 先超时；决定后 `wait`/`read` 重新读 job 返回最新视图。
+  - `allowed-once` 显式只选 `kind === 'allow_once'`，无 `allow_once` 时不再降级为 `allow_always`，改为走兜底提示并记录 `allow_once_missing_no_upgrade` finding。
+  - `handlePermissionRequest` 按当前配置复核自动审批（`permissionPolicy === 'ask'` 且 `permissionAuto !== false`），关闭后历史 job 不再生效并进入队列；`setPermissionAuto({ enabled: false })` 同步清理同会话历史 job。
+  - 同一 `permissionId` 并发审批幂等去重；新请求取代旧卡时旧 pending 立即置 `cancelled`（`decidedBy='superseded'`）；`antigravity_read` 内置 25s 审批预算，超时只放弃本次等待并保留 `pendingPermission`。
+  - `scheduleWakeRetry` / `maybeWake` 仅对真实投递失败计数，结构性原因（`autoWake` 关闭、owner 未恢复、active waiter）不消耗 3 次重试预算也不写 `pendingWake.nextAt`。
+
 ## [0.6.1] - 2026-12-01
 
 ### Changed

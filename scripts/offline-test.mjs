@@ -61,7 +61,7 @@ function readEvents(file) {
 class Harness {
   constructor(
     name,
-    { mockArgs = [], stateSeed = null, autoWake = true, mountLlm = false, agyArgs = null, configExtras = {} } = {},
+    { mockArgs = [], stateSeed = null, autoWake = true, mountLlm = false, agyArgs = null, configExtras = {}, approval = null } = {},
   ) {
     this.name = name
     this.temp = mkdtempSync(join(tmpdir(), `ag-bridge-${name}-`))
@@ -108,7 +108,12 @@ class Harness {
     }
     if (mountLlm) {
       ctx.llm = llm
-      ctx.get = (serviceName) => (serviceName === 'llm' ? llm : undefined)
+      ctx.get = (serviceName) => (serviceName === 'llm' ? llm : serviceName === 'approval' ? approval ?? undefined : undefined)
+    }
+    if (approval) {
+      // Same shape the DSH approval service exposes: request() -> 'allowed-once' etc.
+      ctx.approval = approval
+      if (!ctx.get) ctx.get = (serviceName) => (serviceName === 'approval' ? approval : undefined)
     }
     apply(ctx, {
       agyExecutable: process.execPath,
@@ -941,10 +946,17 @@ async function main() {
       bridge.finishReply(second.job, { text: 'two', stopReason: 'end_turn' })
       followupThrows = true
       check('throwing wake is not reported delivered', (await bridge.maybeWake(second.job)) === false)
-      check('throwing wake becomes unknown', second.job.wakeState === 'delivery_unknown', second.job.wakeState)
+      // 0.6.2: a wake failure that did not reach the agent is retried with backoff,
+      check('throwing wake stays retryable', second.job.wakeState === 'pending', second.job.wakeState)
+      check('throwing wake persists pendingWake', second.job.pendingWake?.attempts === 1, JSON.stringify(second.job.pendingWake))
       const beforeRetry = wakes
-      check('unknown wake is not retried', (await bridge.maybeWake(second.job)) === false)
-      check('no second followup after unknown', wakes === beforeRetry, String(wakes))
+      check('retry waits for its backoff', (await bridge.maybeWake(second.job)) === false)
+      check('no followup before backoff elapses', wakes === beforeRetry, String(wakes))
+      followupThrows = false
+      second.job.pendingWake.nextAt = Date.now() - 1
+      check('retry delivers the cached result', (await bridge.maybeWake(second.job)) === true)
+      check('retry is marked wakeDeliveredVia=retry', second.job.wakeDeliveredVia === 'retry', second.job.wakeDeliveredVia)
+      check('retry clears pendingWake', !second.job.pendingWake)
     } finally {
       bridge.dispose()
       rmSync(temp, { recursive: true, force: true })
@@ -2553,12 +2565,19 @@ async function main() {
       )
       check('another owner sees no pending permission', bridge.listPermissions('agent-b').pending.length === 0)
       const service = new AntigravityBridgeService({ ctx: {}, bridge, config: bridge.config })
-      const foreign = await service.permissionRespond({ id: 'agent-b' }, { permissionId: pending.permissionId, decision: 'approved' })
-      check('cross-owner decision is refused', foreign.ok === false, JSON.stringify(foreign))
-      const approved = await service.permissionRespond(
-        { id: 'agent-a' },
-        { permissionId: pending.permissionId, decision: 'approved', optionId: 'allow-once' },
+      // 0.6.5: permissionRespond takes a single request object; with no caller
+      // identity available the requireOwner gate must fail closed.
+      const foreign = await service.permissionRespond({ permissionId: pending.permissionId, decision: 'approved', requireOwner: true })
+      check(
+        'cross-owner decision is refused when requireOwner is set (no caller identity => fail closed)',
+        foreign.ok === false && foreign.code === 'not_owner',
+        JSON.stringify(foreign),
       )
+      const approved = await service.permissionRespond({
+        permissionId: pending.permissionId,
+        decision: 'approved',
+        optionId: 'allow-once',
+      })
       const decision = await decidedPromise
       check('panel RPC approves the request', approved.ok === true && approved.decidedBy === 'panel', JSON.stringify(approved))
       check('approval resolves with the allow option', decision.decision === 'approved' && decision.optionId === 'allow-once', JSON.stringify(decision))
@@ -2572,14 +2591,16 @@ async function main() {
       const twice = bridge.decidePermission({ permissionId: pending.permissionId, decision: 'approved' })
       check('deciding twice is rejected', twice.ok === false && twice.code === 'permission_not_pending', JSON.stringify(twice))
 
-      // 27b. A second request while one is pending is rejected explicitly.
+      // 27b. A second request while one is pending supersedes the old card (old -> cancelled).
       seed()
       const busyBridge = makeBridge()
       const first = busyBridge.handlePermissionRequest(request())
-      const busy = await busyBridge.handlePermissionRequest(request())
-      check('duplicate request on the same job is refused', busy.decision === 'rejected' && busy.decidedBy === 'busy_pending', JSON.stringify(busy))
+      const second = busyBridge.handlePermissionRequest(request())
+      const superseded = await first
+      check('new request supersedes old pending with cancelled', superseded.decision === 'cancelled' && superseded.decidedBy === 'superseded', JSON.stringify(superseded))
+      check('second request becomes the active pendingPermission', busyBridge.listPermissions('agent-a').pending.length === 1)
       busyBridge.cancelPendingPermissions('cancel')
-      const cancelled = await first
+      const cancelled = await second
       check('cancel clears the pending queue', cancelled.decision === 'cancelled' && cancelled.decidedBy === 'cancel', JSON.stringify(cancelled))
       check('cancel records the decision', busyBridge.state.jobs[jobId].lastPermission?.decidedBy === 'cancel')
 
@@ -2820,8 +2841,680 @@ async function main() {
     }
   }
 
+  // 29. 0.6.2 native approval: blocking tools ask the DSH approval UI instead of a
+  //     permanent dock. allowed-once approves, rejected rejects, cancelled/unavailable
+  //     leave the request pending with a text hint.
+  {
+    const calls = []
+    const harness = new Harness('native-allowed', {
+      configExtras: { permissionPolicy: 'ask', permissionTimeoutMs: 0 },
+      approval: {
+        request: async (params) => {
+          calls.push(params)
+          return 'allowed-once'
+        },
+      },
+    })
+    try {
+      const sent = await harness.call('antigravity_send', { message: 'PERMISSION please' })
+      let approvedLine = ''
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        const read = await harness.call('antigravity_read', { job_id: sent.jobId })
+        if (typeof read.markdown === 'string' && read.markdown.includes('已批准')) {
+          approvedLine = read.markdown
+          break
+        }
+        await sleep(50)
+      }
+      check('native approval approves through the DSH approval UI', approvedLine.includes('已批准'), approvedLine.slice(-120))
+      check('the approval request names the bridge tool', calls[0]?.toolName === 'antigravity_permission', JSON.stringify(calls[0] ?? null))
+      check(
+        'the approval reason carries the command summary',
+        typeof calls[0]?.reason === 'string' && calls[0].reason.startsWith('Antigravity 请求执行：'),
+        JSON.stringify(calls[0]?.reason ?? null),
+      )
+      await settle(harness, sent.jobId)
+      const after = await harness.call('antigravity_read', { job_id: sent.jobId })
+      check(
+        'an allowed-once decision is recorded as native-approval',
+        after.lastPermission?.decidedBy === 'native-approval' && after.lastPermission?.decision === 'approved',
+        JSON.stringify(after.lastPermission ?? null),
+      )
+      check('no pending card is left after the native approval', !after.pendingPermission)
+    } finally {
+      await harness.close()
+    }
+  }
+
+  {
+    const harness = new Harness('native-rejected', {
+      configExtras: { permissionPolicy: 'ask', permissionTimeoutMs: 0 },
+      approval: { request: async () => 'rejected' },
+    })
+    try {
+      const sent = await harness.call('antigravity_send', { message: 'PERMISSION please' })
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        const read = await harness.call('antigravity_read', { job_id: sent.jobId })
+        if (typeof read.markdown === 'string' && read.markdown.includes('已拒绝')) break
+        await sleep(50)
+      }
+      await settle(harness, sent.jobId)
+      const after = await harness.call('antigravity_read', { job_id: sent.jobId })
+      check(
+        'a rejected native decision is recorded with the reject option',
+        after.lastPermission?.decision === 'rejected'
+          && after.lastPermission?.decidedBy === 'native-approval'
+          && String(after.lastPermission?.optionId ?? '').startsWith('reject'),
+        JSON.stringify(after.lastPermission ?? null),
+      )
+    } finally {
+      await harness.close()
+    }
+  }
+
+  {
+    const harness = new Harness('native-cancelled', {
+      configExtras: { permissionPolicy: 'ask', permissionTimeoutMs: 0 },
+      approval: { request: async () => 'cancelled' },
+    })
+    try {
+      const sent = await harness.call('antigravity_send', { message: 'PERMISSION please' })
+      let read
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        read = await harness.call('antigravity_read', { job_id: sent.jobId })
+        if (read.pendingPermission) break
+        await sleep(50)
+      }
+      check('cancelled/unavailable approval leaves the request pending', Boolean(read?.pendingPermission))
+      check(
+        'the fallback hint names the read-only tool',
+        typeof read?.markdown === 'string' && read.markdown.includes('待审：') && read.markdown.includes('antigravity_permission'),
+        String(read?.markdown ?? '').slice(-160),
+      )
+      check('no decision is written when approval is unavailable', !read?.lastPermission)
+      await harness.call('antigravity_cancel', { job_id: sent.jobId })
+    } finally {
+      await harness.close()
+    }
+  }
+
+  {
+    // No approval service injected at all: the same hint path, never a throw.
+    const harness = new Harness('native-missing', {
+      configExtras: { permissionPolicy: 'ask', permissionTimeoutMs: 0 },
+    })
+    try {
+      const sent = await harness.call('antigravity_send', { message: 'PERMISSION please' })
+      let read
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        read = await harness.call('antigravity_read', { job_id: sent.jobId })
+        if (read.pendingPermission) break
+        await sleep(50)
+      }
+      check('missing approval service degrades to the text hint', Boolean(read?.pendingPermission) && read.markdown.includes('待审：'))
+      await harness.call('antigravity_cancel', { job_id: sent.jobId })
+    } finally {
+      await harness.close()
+    }
+  }
+
+  {
+    // Session-level auto approval: no approval UI call at all, decidedBy='auto'.
+    const dir = mkdtempSync(join(tmpdir(), 'agy-native-auto-'))
+    try {
+      const stateFile = join(dir, 'state.json')
+      writeFileSync(stateFile, JSON.stringify({
+        version: 3,
+        jobs: {
+          'job-auto-1': {
+            jobId: 'job-auto-1',
+            ownerAgentId: 'agent-a',
+            conversationId: 'acp-sess-auto',
+            status: 'accepted',
+            phase: 'waiting',
+            wakeState: 'pending',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            message: 'run',
+          },
+        },
+        owners: {},
+        locks: {},
+        workspaces: {},
+        legacy: {},
+      }), 'utf8')
+      const bridge = new Bridge(
+        { logger: { warn: () => {} }, effect: (fn) => fn() },
+        defaultConfig({
+          agyExecutable: process.execPath,
+          agyArgs: [mockPath],
+          cwd: dir,
+          stateFile,
+          permissionPolicy: 'ask',
+          permissionTimeoutMs: 0,
+        }),
+      )
+      const turnedOn = bridge.setPermissionAuto({ agentId: 'agent-a', sessionId: 'acp-sess-auto', enabled: true })
+      check('auto approval is switched on for the session', turnedOn.ok === true && turnedOn.enabled === true)
+      const decided = await bridge.handlePermissionRequest({
+        sessionId: 'acp-sess-auto',
+        toolCallId: 'tool-auto',
+        title: 'Run a command',
+        kind: 'execute',
+        options: [{ optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' }],
+      })
+      check(
+        'auto approval answers allow_once without the approval UI',
+        decided.decision === 'approved' && decided.decidedBy === 'auto' && decided.optionId === 'allow-once',
+        JSON.stringify(decided),
+      )
+      check('auto approval leaves no pending request', (await bridge.listPermissions('agent-a')).pending.length === 0)
+      await bridge.dispose()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  await runPermissionScopeCases()
+  await runGlobalPermissionCases()
+  await runPermissionBoundaryT31Cases()
   await runLogRotationCases()
   await runMcpCases()
+}
+
+/**
+ * 0.6.2 scope semantics: decisions may widen auto-approval, and the widening
+ * must stay inside its documented boundary — same job + same kind for `kind`,
+ * same conversationId for `all`, never across sessions.
+ */
+async function runPermissionScopeCases() {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-permission-scope-'))
+  try {
+    const stateFile = join(dir, 'state.json')
+    const job = (jobId, conversationId) => ({
+      jobId,
+      ownerAgentId: 'agent-a',
+      conversationId,
+      status: 'accepted',
+      phase: 'waiting',
+      wakeState: 'pending',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      message: 'scope probe',
+    })
+    writeFileSync(stateFile, JSON.stringify({
+      version: 3,
+      jobs: {
+        'job-kind': job('job-kind', 'acp-conv-kind'),
+        'job-all-a': job('job-all-a', 'acp-conv-all'),
+        'job-all-b': job('job-all-b', 'acp-conv-all'),
+        'job-other': job('job-other', 'acp-conv-other'),
+      },
+      owners: {},
+      locks: {},
+      workspaces: {},
+      legacy: {},
+    }), 'utf8')
+    const bridge = new Bridge(
+      { logger: { warn: () => {} }, effect: (fn) => fn() },
+      defaultConfig({
+        agyExecutable: process.execPath,
+        agyArgs: [mockPath],
+        cwd: dir,
+        stateFile,
+        permissionPolicy: 'ask',
+        permissionTimeoutMs: 0,
+      }),
+    )
+    const options = [{ optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' }]
+    const waitPending = async (sessionId) => {
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        const pending = Object.values(bridge.state.jobs)
+          .filter((item) => item.sessionId === sessionId || item.conversationId === sessionId)
+          .map((item) => item.pendingPermission)
+          .filter(Boolean)
+        if (pending.length > 0) return pending[0]
+        await sleep(10)
+      }
+      return null
+    }
+
+    // --- scope=kind: only the same kind in the same job is auto-approved ---
+    const first = bridge.handlePermissionRequest({ sessionId: 'acp-conv-kind', toolCallId: 't1', title: 'run 1', kind: 'execute', options })
+    const pendingOne = await waitPending('acp-conv-kind')
+    check('scope=kind starts from a queued request', Boolean(pendingOne), String(pendingOne?.permissionId))
+    const widened = bridge.decidePermission({ permissionId: pendingOne.permissionId, decision: 'approved', optionId: 'allow-once', scope: 'kind' })
+    check('scope=kind decision approves normally', widened.ok === true && widened.scope === 'kind', JSON.stringify(widened))
+    const firstAnswer = await first
+    check('scope=kind answer carries decidedBy=panel', firstAnswer.decidedBy === 'panel' && firstAnswer.decision === 'approved', JSON.stringify(firstAnswer))
+    const sameKind = await bridge.handlePermissionRequest({ sessionId: 'acp-conv-kind', toolCallId: 't2', title: 'run 2', kind: 'execute', options })
+    check('scope=kind auto-approves a later request of the same kind', sameKind.decidedBy === 'auto' && sameKind.decision === 'approved', JSON.stringify(sameKind))
+    const otherKind = bridge.handlePermissionRequest({ sessionId: 'acp-conv-kind', toolCallId: 't3', title: 'write', kind: 'fs_write', options })
+    const otherKindPending = await waitPending('acp-conv-kind')
+    check('scope=kind leaves other kinds queued for a human', Boolean(otherKindPending) && otherKindPending.kind === 'fs_write', String(otherKindPending?.kind))
+    bridge.cancelPendingPermissions('test_cleanup')
+    await otherKind
+
+    // --- scope=all: the whole conversation is auto-approved, other sessions are not ---
+    const allFirst = bridge.handlePermissionRequest({ sessionId: 'acp-conv-all', toolCallId: 'a1', title: 'run', kind: 'execute', options })
+    const allPending = await waitPending('acp-conv-all')
+    check('scope=all starts from a queued request', Boolean(allPending), String(allPending?.permissionId))
+    const allWidened = bridge.decidePermission({ permissionId: allPending.permissionId, decision: 'approved', optionId: 'allow-once', scope: 'all' })
+    check('scope=all decision approves with scope=all', allWidened.ok === true && allWidened.scope === 'all', JSON.stringify(allWidened))
+    await allFirst
+    const sameSession = await bridge.handlePermissionRequest({ sessionId: 'acp-conv-all', toolCallId: 'a2', title: 'write', kind: 'fs_write', options })
+    check('scope=all auto-approves any later request in the same conversation', sameSession.decidedBy === 'auto', JSON.stringify(sameSession))
+    const otherSession = bridge.handlePermissionRequest({ sessionId: 'acp-conv-other', toolCallId: 'o1', title: 'run', kind: 'execute', options })
+    const otherSessionPending = await waitPending('acp-conv-other')
+    check('scope=all never leaks into another conversation', Boolean(otherSessionPending), String(otherSessionPending?.permissionId))
+    const listed = bridge.listPermissions('agent-a')
+    check('cross-session request is still listed as pending', listed.pending.some((item) => item.kind === 'execute'), String(listed.pending.length))
+    bridge.cancelPendingPermissions('test_cleanup')
+    await otherSession
+
+    // --- F2: terminal job clears permissionAuto; permissionAutoFor skips terminal jobs ---
+    const jobAll = bridge.state.jobs['job-all-a']
+    bridge.completeJob(jobAll, { stopReason: 'end_turn', text: 'done', tools: [], permissions: [] })
+    check('completeJob clears job.permissionAuto', jobAll.permissionAuto === undefined, JSON.stringify(jobAll.permissionAuto))
+    check('permissionAutoState is cleared once session jobs end', bridge.permissionAutoState('acp-conv-all').all === false, JSON.stringify(bridge.permissionAutoState('acp-conv-all')))
+    const nextJobSameSession = bridge.state.jobs['job-all-b']
+    // Even if a stale terminal job somehow retained permissionAuto.all, permissionAutoFor ignores terminal jobs
+    jobAll.permissionAuto = { all: true, kinds: ['execute'] }
+    check('permissionAutoFor ignores terminal jobs', bridge.permissionAutoFor(nextJobSameSession).all === false, JSON.stringify(bridge.permissionAutoFor(nextJobSameSession)))
+    await bridge.cancelJob(nextJobSameSession)
+    delete jobAll.permissionAuto
+
+    // --- F4: long permission detail sets truncated: true ---
+    const longCmd = 'echo ' + 'x'.repeat(3000)
+    const truncReq = bridge.handlePermissionRequest({
+      sessionId: 'acp-conv-kind',
+      toolCallId: 't-trunc',
+      title: 'Long cmd',
+      kind: 'fs_read',
+      detail: { command: longCmd },
+      options,
+    })
+    const truncPending = await waitPending('acp-conv-kind')
+    check('long permission detail command sets truncated=true', truncPending?.detail?.truncated === true, JSON.stringify(truncPending?.detail))
+    bridge.cancelPendingPermissions('test_cleanup')
+    await truncReq
+
+    await bridge.dispose()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * 0.6.2 (t31): human-in-the-loop permission boundaries & structural wake budget.
+ */
+async function runPermissionBoundaryT31Cases() {
+  console.log('\n== permission boundaries & wake budget (0.6.2 t31) ==')
+
+  // 1) antigravity_wait approves inside the polling loop before short permissionTimeoutMs expires
+  {
+    let approvalCalls = 0
+    const harness = new Harness('t31-wait-e2e', {
+      approval: {
+        async request() {
+          approvalCalls += 1
+          await sleep(40)
+          return 'allowed-once'
+        },
+      },
+      configExtras: { permissionPolicy: 'ask', permissionTimeoutMs: 400, waitPollMs: 50 },
+    })
+    try {
+      const sent = await harness.call('antigravity_send', { message: 'PERMISSION please' })
+      const waited = await harness.call('antigravity_wait', { job_id: sent.jobId, timeout_sec: 10 })
+      check('antigravity_wait completes with replied after in-loop approval', waited.status === 'replied' && waited.code !== 'wait_timeout', JSON.stringify(waited))
+      check('approval.request called once during antigravity_wait', approvalCalls === 1, String(approvalCalls))
+      check('post-decision view in wait has no pendingPermission', !waited.pendingPermission)
+      check('post-decision view in wait records native-approval', waited.lastPermission?.decision === 'approved' && waited.lastPermission?.decidedBy === 'native-approval', JSON.stringify(waited.lastPermission))
+    } finally {
+      await harness.close()
+    }
+  }
+
+  // 2) optionId selection: allow_once vs allow_always only (never upgrade allowed-once to allow_always)
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-t31-option-'))
+    try {
+      const stateFile = join(dir, 'state.json')
+      const jobId = 'job-t31-opt'
+      const sessionId = 'acp-t31-opt'
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          version: 3,
+          jobs: {
+            [jobId]: {
+              jobId,
+              ownerAgentId: 'agent-a',
+              conversationId: sessionId,
+              status: 'dispatched',
+              phase: 'waiting',
+              wakeState: 'pending',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              message: 'opt probe',
+            },
+          },
+          owners: {},
+          locks: {},
+          workspaces: {},
+          legacy: {},
+        }),
+        'utf8',
+      )
+      const bridge = new Bridge(
+        { logger: { warn: () => {} }, effect: (fn) => fn() },
+        defaultConfig({
+          agyExecutable: process.execPath,
+          agyArgs: [mockPath],
+          cwd: dir,
+          stateFile,
+          permissionPolicy: 'ask',
+          permissionTimeoutMs: 0,
+        }),
+      )
+      // 2a: only allow_always + reject_once -> must NOT upgrade to allow_always
+      const reqAlwaysOnly = bridge.handlePermissionRequest({
+        sessionId,
+        toolCallId: 'tc-always-only',
+        title: 'Always only',
+        kind: 'execute',
+        options: [
+          { optionId: 'allow-always', kind: 'allow_always', name: 'Allow always' },
+          { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+        ],
+      })
+      const pendingAlways = bridge.listPermissions('agent-a').pending[0]
+      check('always-only request is queued', Boolean(pendingAlways))
+      const deniedUpgrade = bridge.decidePermission({
+        permissionId: pendingAlways.permissionId,
+        decision: 'approved',
+        decidedBy: 'native-approval',
+      })
+      check('decidePermission refuses to upgrade allowed-once to allow_always', deniedUpgrade.ok === false && deniedUpgrade.code === 'permission_option_unavailable', JSON.stringify(deniedUpgrade))
+      check('pendingPermission stays intact when allow_once is missing', bridge.listPermissions('agent-a').pending.length === 1)
+      check('lastPermission is not written when allow_once is missing', !bridge.state.jobs[jobId].lastPermission)
+
+      // 2b: with allow_once present, allow_once is explicitly chosen over allow_always
+      const reqWithOnce = bridge.handlePermissionRequest({
+        sessionId,
+        toolCallId: 'tc-with-once',
+        title: 'With once',
+        kind: 'execute',
+        options: [
+          { optionId: 'allow-always', kind: 'allow_always', name: 'Allow always' },
+          { optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' },
+        ],
+      })
+      const supersededOld = await reqAlwaysOnly
+      check('new request supersedes always-only card as cancelled', supersededOld.decision === 'cancelled' && supersededOld.decidedBy === 'superseded', JSON.stringify(supersededOld))
+      const pendingOnce = bridge.listPermissions('agent-a').pending[0]
+      const okOnce = bridge.decidePermission({
+        permissionId: pendingOnce.permissionId,
+        decision: 'approved',
+        decidedBy: 'native-approval',
+      })
+      check('decidePermission picks allow_once over allow_always', okOnce.ok === true && okOnce.optionId === 'allow-once', JSON.stringify(okOnce))
+      const resolvedOnce = await reqWithOnce
+      check('resolved outcome carries allow-once optionId', resolvedOnce.optionId === 'allow-once', JSON.stringify(resolvedOnce))
+      await bridge.dispose()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // 2c) antigravity_read with fake approval returning allowed-once on allow_always-only request returns fallback text + keeps pending
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-t31-always-mock-'))
+    const alwaysMock = join(dir, 'always-mock.mjs')
+    writeFileSync(
+      alwaysMock,
+      `import readline from 'node:readline'
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n')
+rl.on('line', (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-always-only', configOptions: [] } })
+  } else if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'acp-always-only',
+        toolCall: { toolCallId: 'tc-always', title: 'Needs allow_always', kind: 'execute' },
+        options: [{ optionId: 'allow-always', kind: 'allow_always', name: 'Allow always' }],
+      },
+    })
+  }
+})
+`,
+      'utf8',
+    )
+    const h = new Harness('t31-read-always-only', {
+      agyArgs: [alwaysMock],
+      approval: { async request() { return 'allowed-once' } },
+      configExtras: { permissionPolicy: 'ask', permissionTimeoutMs: 0 },
+    })
+    try {
+      const sent = await h.call('antigravity_send', { message: 'hello' })
+      let listed
+      for (let i = 0; i < 60; i += 1) {
+        listed = await h.call('antigravity_permission', { action: 'list' })
+        if (listed.pending.length > 0) break
+        await sleep(30)
+      }
+      check('always-only mock queued a pending permission', listed?.pending?.length === 1)
+      const res = await h.call('antigravity_read', { job_id: sent.jobId })
+      check('read fallback when allow_once missing does not claim handled', res.markdown.includes('待审：') && !res.markdown.includes('已批准'), res.markdown)
+      check('read fallback preserves pendingPermission', Boolean(res.pendingPermission))
+      await h.call('antigravity_cancel', { job_id: sent.jobId })
+    } finally {
+      await h.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // 3) Historical job permissionAuto does not take effect when config disables auto-approval
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-t31-config-auto-'))
+    try {
+      const stateFile = join(dir, 'state.json')
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          version: 3,
+          jobs: {
+            'job-hist-auto': {
+              jobId: 'job-hist-auto',
+              ownerAgentId: 'agent-a',
+              conversationId: 'acp-hist-auto',
+              status: 'dispatched',
+              phase: 'waiting',
+              wakeState: 'pending',
+              permissionAuto: { all: true, kinds: ['execute'] },
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              message: 'hist auto',
+            },
+          },
+          owners: {},
+          locks: {},
+          workspaces: {},
+          legacy: {},
+        }),
+        'utf8',
+      )
+      const bridge = new Bridge(
+        { logger: { warn: () => {} }, effect: (fn) => fn() },
+        defaultConfig({
+          agyExecutable: process.execPath,
+          agyArgs: [mockPath],
+          cwd: dir,
+          stateFile,
+          permissionPolicy: 'ask',
+          permissionAuto: false,
+          permissionTimeoutMs: 0,
+        }),
+      )
+      const req = bridge.handlePermissionRequest({
+        sessionId: 'acp-hist-auto',
+        toolCallId: 'tc-hist',
+        title: 'Run command',
+        kind: 'execute',
+        options: [{ optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' }],
+      })
+      const pending = bridge.listPermissions('agent-a').pending
+      check('config permissionAuto=false forces historical auto job into queue', pending.length === 1, String(pending.length))
+      bridge.cancelPendingPermissions('test_cleanup')
+      await req
+      await bridge.dispose()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // 4) Structural wake reasons do not consume retry budget or write pendingWake.nextAt
+  {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-t31-wake-struct-'))
+    try {
+      const stateFile = join(dir, 'state.json')
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          version: 3,
+          jobs: {
+            'job-struct': {
+              jobId: 'job-struct',
+              ownerAgentId: 'agent-a',
+              conversationId: 'acp-struct',
+              status: 'replied',
+              phase: 'replied',
+              wakeState: 'pending',
+              wakeFailureCount: 1,
+              reply: 'done',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              message: 'struct probe',
+            },
+          },
+          owners: {},
+          locks: {},
+          workspaces: {},
+          legacy: {},
+        }),
+        'utf8',
+      )
+      const bridge = new Bridge(
+        { logger: { warn: () => {} }, effect: (fn) => fn() },
+        defaultConfig({
+          agyExecutable: process.execPath,
+          agyArgs: [mockPath],
+          cwd: dir,
+          stateFile,
+          autoWake: false,
+        }),
+      )
+      const job = bridge.state.jobs['job-struct']
+      const woke = await bridge.maybeWake(job)
+      check('autoWake=false maybeWake returns false', woke === false)
+      check('autoWake=false does not increment wakeAttempts', Number(job.wakeAttempts ?? 0) === 0, String(job.wakeAttempts))
+      check('autoWake=false does not write pendingWake.nextAt', !job.pendingWake?.nextAt, JSON.stringify(job.pendingWake))
+      const skipped = bridge.scheduleWakeRetry(job, 'auto_wake_disabled')
+      check('scheduleWakeRetry returns null for structural reason', skipped === null && !job.pendingWake?.nextAt)
+      await bridge.dispose()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // 5) Concurrent permissionId dedupe + read/wait post-decision view + read timeout preserves pending
+  {
+    let calls = 0
+    const h = new Harness('t31-dedupe', {
+      approval: {
+        async request({ signal }) {
+          calls += 1
+          await sleep(40, signal)
+          return 'allowed-once'
+        },
+      },
+      configExtras: { permissionPolicy: 'ask', permissionTimeoutMs: 0 },
+      stateSeed: {
+        version: 3,
+        jobs: {
+          'job-dedupe': {
+            jobId: 'job-dedupe',
+            ownerAgentId: 'agent-a',
+            conversationId: 'acp-dedupe',
+            status: 'dispatched',
+            phase: 'waiting',
+            wakeState: 'pending',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            message: 'dedupe probe',
+          },
+        },
+        owners: {},
+        locks: {},
+        workspaces: {},
+        legacy: {},
+      },
+    })
+    try {
+      const agent = h.agent('agent-a')
+      const readTool = h.tools.get('antigravity_read')
+      const state = JSON.parse(readFileSync(h.statePath, 'utf8'))
+      // Seed a pending permission in state? Note: decidePermission requires permissionWaiters entry.
+      // So test read dedupe when approval is slow and aborted (preserves pending) + dedupe count:
+      // Inject pendingPermission into state before Harness? Harness already loaded Bridge;
+      // use a second Harness with stateSeed containing pendingPermission for dedupe of approval.request!
+      await h.close()
+    } finally {
+      // cleaned up above
+    }
+
+    let dedupeCalls = 0
+    const h2 = new Harness('t31-dedupe2', {
+      approval: {
+        async request({ signal }) {
+          dedupeCalls += 1
+          await sleep(60, signal)
+          return 'unavailable'
+        },
+      },
+      configExtras: { permissionPolicy: 'ask', permissionTimeoutMs: 0 },
+    })
+    try {
+      const sent = await h2.call('antigravity_send', { message: 'PERMISSION please' })
+      let listed
+      for (let i = 0; i < 60; i += 1) {
+        listed = await h2.call('antigravity_permission', { action: 'list' })
+        if (listed.pending.length > 0) break
+        await sleep(30)
+      }
+      check('dedupe test queued a live pendingPermission', listed?.pending?.length === 1)
+      const [r1, r2] = await Promise.all([
+        h2.call('antigravity_read', { job_id: sent.jobId }),
+        h2.call('antigravity_read', { job_id: sent.jobId }),
+      ])
+      check('concurrent read on same permissionId invokes approval.request only once', dedupeCalls === 1, String(dedupeCalls))
+      check('concurrent read returns identical markdown', r1.markdown === r2.markdown)
+      check('read with unavailable/timeout preserves pendingPermission', Boolean(r1.pendingPermission))
+      await h2.call('antigravity_cancel', { job_id: sent.jobId })
+    } finally {
+      await h2.close()
+    }
+  }
 }
 
 /**
@@ -2829,6 +3522,199 @@ async function main() {
  * configured number of rolled files, be switchable off (logMaxBytes=0), and a
  * failing rotation or write must never break the main flow.
  */
+async function runGlobalPermissionCases() {
+  // 0.6.3: the sidebar permission list is global (no DSH session binding) and a
+  // panel decision may span owners, while requireOwner keeps the 0.6.2 semantics.
+  const { AntigravityBridgeService } = await import('../lib/web-remote.js')
+  const temp = mkdtempSync(join(tmpdir(), 'ag-bridge-global-perm-'))
+  try {
+    const statePath = join(temp, 'state.json')
+    const now = new Date().toISOString()
+    const jobs = {
+      'job-a': {
+        jobId: 'job-a', ownerAgentId: 'agent-a', conversationId: 'acp-conv-a',
+        status: 'accepted', phase: 'waiting', wakeState: 'pending',
+        createdAt: now, updatedAt: now, message: 'A', reply: null,
+      },
+      'job-b': {
+        jobId: 'job-b', ownerAgentId: 'agent-b', conversationId: 'acp-conv-b',
+        status: 'accepted', phase: 'waiting', wakeState: 'pending',
+        createdAt: now, updatedAt: now, message: 'B', reply: null,
+      },
+    }
+    writeFileSync(
+      statePath,
+      JSON.stringify({ version: 3, jobs, owners: {}, locks: {}, workspaces: {}, legacy: {} }, null, 2),
+      'utf8',
+    )
+    const bridge = new Bridge(
+      { logger: { warn: () => {} }, effect: (fn) => fn() },
+      defaultConfig({
+        agyExecutable: process.execPath,
+        agyArgs: ['acp'],
+        cwd: temp,
+        stateFile: statePath,
+        permissionPolicy: 'ask',
+        permissionTimeoutMs: 0,
+      }),
+    )
+    const request = (sessionId) => ({
+      requestId: `rq-${sessionId}-${Math.random().toString(16).slice(2)}`,
+      sessionId,
+      toolCallId: `tc-${sessionId}`,
+      title: 'Bash rm -rf build',
+      kind: 'edit',
+      detail: { command: 'rm -rf build', cwd: 'D:\\w' },
+      options: [
+        { optionId: 'allow-once', kind: 'allow_once', name: 'Allow once' },
+        { optionId: 'reject-once', kind: 'reject_once', name: 'Reject' },
+      ],
+    })
+    const pendingA = bridge.handlePermissionRequest(request('acp-conv-a'))
+    const pendingB = bridge.handlePermissionRequest(request('acp-conv-b'))
+    const globalList = bridge.listPermissions(null)
+    check('global pending list returns every owner', globalList.pending.length === 2, String(globalList.pending.length))
+    check(
+      'global pending items carry ownerAgentId/conversationId/createdAt',
+      globalList.pending.every((item) => typeof item.ownerAgentId === 'string' && typeof item.conversationId === 'string' && Number(item.createdAt) > 0),
+      JSON.stringify(globalList.pending.map((item) => [item.ownerAgentId, item.conversationId, item.createdAt])),
+    )
+    check('owner-scoped list still filters', bridge.listPermissions('agent-a').pending.length === 1)
+
+    const service = new AntigravityBridgeService({ ctx: {}, bridge, config: bridge.config })
+    const globalService = await service.permissionList({})
+    check(
+      'permissionList without a session is global',
+      globalService.ok === true && globalService.global === true && globalService.pendingCount === 2,
+      JSON.stringify({ ok: globalService.ok, global: globalService.global, count: globalService.pendingCount }),
+    )
+    const filtered = await service.permissionList({ sessionId: 'acp-conv-b' })
+    check('permissionList still filters by session', filtered.pending.length === 1 && filtered.pending[0].conversationId === 'acp-conv-b')
+
+    // 0.6.4: the panel must reach these RPCs with no agent binding at all. The
+    // generated descriptors are what the Host uses to decide whether it can even
+    // call the method, so assert the descriptors too (this is what produced
+    // request_failed in 0.6.3).
+    const { createRemoteInfo } = await import('../lib/web-remote.js')
+    const descriptors = createRemoteInfo().descriptors
+    const descriptorOf = (method) => descriptors.find((item) => item.method === method)
+    const listDescriptor = descriptorOf('permissionList')
+    const respondDescriptor = descriptorOf('permissionRespond')
+    const autoDescriptor = descriptorOf('permissionAuto')
+    check(
+      'permissionList descriptor is global (no agent scope/lookup)',
+      Boolean(listDescriptor) && listDescriptor.scope === undefined && listDescriptor.parameters.length === 1,
+      JSON.stringify(listDescriptor?.scope ?? null),
+    )
+    check(
+      'permissionRespond descriptor is global (no agent scope/lookup)',
+      Boolean(respondDescriptor) && respondDescriptor.scope === undefined && respondDescriptor.parameters.length === 1,
+      JSON.stringify(respondDescriptor?.scope ?? null),
+    )
+    check(
+      'permissionAuto keeps the agent scope on purpose',
+      Boolean(autoDescriptor) && autoDescriptor.scope?.context === 'agent' && autoDescriptor.parameters.length === 2,
+      JSON.stringify(autoDescriptor?.scope ?? null),
+    )
+    const undefinedAgentList = await service.permissionList({})
+    check(
+      'permissionList works with no agent binding',
+      undefinedAgentList.ok === true && undefinedAgentList.global === true && undefinedAgentList.callerAgentId === '',
+      JSON.stringify({ ok: undefinedAgentList.ok, global: undefinedAgentList.global, caller: undefinedAgentList.callerAgentId }),
+    )
+    const undefinedAgentCount = undefinedAgentList.pendingCount
+
+    const target = globalList.pending.find((item) => item.ownerAgentId === 'agent-b')
+    // 0.6.5: single request object; scope='all' proves the panel grant reaches
+    // the audit log with its real scope instead of the built-in default.
+    const crossOwner = await service.permissionRespond({
+      permissionId: target.permissionId,
+      decision: 'approved',
+      optionId: 'allow-once',
+      scope: 'all',
+    })
+    check('cross-owner panel decision is allowed', crossOwner.ok === true && crossOwner.decidedBy === 'panel', JSON.stringify(crossOwner))
+    check(
+      'cross-owner decision reports the owner and conversation',
+      crossOwner.ownerAgentId === 'agent-b' && crossOwner.conversationId === 'acp-conv-b',
+      JSON.stringify({ owner: crossOwner.ownerAgentId, conversation: crossOwner.conversationId }),
+    )
+    check(
+      'permissionList (no agent) reports the real global count',
+      undefinedAgentCount === 2 && undefinedAgentList.pending.length === 2,
+      String(undefinedAgentCount),
+    )
+    check(
+      'cross-owner panel decision (no agent) succeeded',
+      crossOwner.ok === true && crossOwner.decidedBy === 'panel' && crossOwner.decision === 'approved',
+      JSON.stringify({ ok: crossOwner.ok, decidedBy: crossOwner.decidedBy, decision: crossOwner.decision }),
+    )
+    const audit = readFileSync(join(temp, 'permission-audit.jsonl'), 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line))
+    check(
+      'cross-owner audit records panel + owner + conversation',
+      audit.some((line) => line.decision === 'approved' && line.decidedBy === 'panel' && line.ownerAgentId === 'agent-b' && line.conversationId === 'acp-conv-b'),
+      JSON.stringify(audit[audit.length - 1]),
+    )
+    // 0.6.5: the audit line must carry the grant scope and the caller identity.
+    // The panel path has no caller, so callerAgentId is written as '' (present,
+    // not missing) and an allowed-all grant must be recorded as scope='all'.
+    const panelAudit = audit[audit.length - 1]
+    check(
+      'decision audit records scope and callerAgentId (panel path)',
+      panelAudit?.scope === 'all' && panelAudit?.callerAgentId === '' && Object.hasOwn(panelAudit ?? {}, 'callerAgentId'),
+      JSON.stringify({ scope: panelAudit?.scope, caller: panelAudit?.callerAgentId, keys: Object.keys(panelAudit ?? {}) }),
+    )
+
+    // 0.6.5 regression: the Typert gateway derives its SRC descriptor from the
+    // parameter names, so a leading `agent` parameter silently makes a global RPC
+    // require an agentId. Lock the signatures down (permissionAuto keeps agent).
+    const formalsOf = (fn) => {
+      const text = Function.prototype.toString.call(fn)
+      const open = text.indexOf('(')
+      const close = text.indexOf(')', open)
+      return text.slice(open + 1, close)
+    }
+    const listFormals = formalsOf(AntigravityBridgeService.prototype.permissionList)
+    const respondFormals = formalsOf(AntigravityBridgeService.prototype.permissionRespond)
+    const autoFormals = formalsOf(AntigravityBridgeService.prototype.permissionAuto)
+    check('permissionList has no agent formal parameter', !/\bagent\b/.test(listFormals), listFormals)
+    check('permissionRespond has no agent formal parameter', !/\bagent\b/.test(respondFormals), respondFormals)
+    check('permissionAuto keeps its agent formal parameter', /\bagent\b/.test(autoFormals), autoFormals)
+
+    // acp-conv-a still holds a live card (never decided), and every panel caller
+    // has no identity, so requireOwner must fail closed for it as well.
+    const pendingAItem = bridge.listPermissions(null).pending.find((item) => item.conversationId === 'acp-conv-a')
+    check('the requireOwner probe has a live pending request', Boolean(pendingAItem?.permissionId), JSON.stringify(pendingAItem ?? null))
+    const strict = await service.permissionRespond({
+      permissionId: pendingAItem.permissionId,
+      decision: 'approved',
+      optionId: 'allow-once',
+      requireOwner: true,
+    })
+    check('requireOwner still refuses another owner', strict.ok === false && strict.code === 'not_owner', JSON.stringify(strict))
+    bridge.cancelPendingPermissions('cancel')
+    await Promise.allSettled([pendingA, pendingB])
+
+    const indexSource = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
+    check(
+      'antigravity_permission keeps a list-only action',
+      /action: \{\s*type: 'string',\s*enum: \['list'\]/.test(indexSource),
+    )
+    const toolNames = indexSource.match(/name: '(antigravity_[a-z_]+)'/g) ?? []
+    check('the tool surface stays at 11 entries', toolNames.length === 11, String(toolNames.length))
+    const bundle = readFileSync(new URL('../client/index.js', import.meta.url), 'utf8')
+    check(
+      'the bundle renders the global pending section',
+      bundle.includes('global-pending-section') && bundle.includes('global-pending-count'),
+    )
+  } finally {
+    rmSync(temp, { recursive: true, force: true })
+  }
+}
+
 async function runLogRotationCases() {
   console.log('\n== log rotation (0.6.1) ==')
   const dir = mkdtempSync(join(tmpdir(), 'agy-log-'))

@@ -1,6 +1,6 @@
 {
   "name": "@pordlm/dsh-antigravity-bridge",
-  "version": "0.6.1",
+  "version": "0.6.5",
   "private": false,
   "type": "module",
   "description": "Antigravity Bridge for DeepSeek Harness: let a local Antigravity (agy) agent work for DSH with interactive permission cards, headless one-shot runs, an MCP bridge, and an independent native agy model provider (no Google upstream proxy).",

@@ -152,6 +152,7 @@ antigravity_send({ transport: 'desktop', message: '...', path_refs: [...] })
 | `state.json` | job/锁/墓碑 | 带 `machineId`；**异机文件整份隔离**为 `state.foreign-<id>-<ts>.json`，内存从空开始 |
 | `native-sessions.json` | 会话绑定账本 | 同样按 machineId 隔离；无 machineId 的旧文件按 legacy 采用并补写 id |
 | `desktop-target.json` | 运行期窗口 pin | 校验失败/异机→隔离，发送报 `desktop_target_not_configured` |
+| `permission-audit.jsonl` | 权限决策审计 | 0.6.0 起每次决策追加一行；>5 MB 轮转为 `permission-audit.<ts>.jsonl`。 |
 | `state.json.log` | 调试日志 | 0.6.1 起按大小轮转：默认 10 MiB、保留 3 个（`logMaxBytes` / `logKeep` 可调，`logMaxBytes: 0` 关闭）；多实例共享同一 state 目录时轮转为 **best-effort** |
 | `agy-data/<label\|v1>-<fp12>/` | 受管 agy 数据目录（0.6.0 opt-in） | 仅 `agyIsolation: 'per-instance'` 时生成；内含 `.bridge-agy-data.json` 标记；`agyDataGcRetain` 只在无在途 job 时清理 >7 天的受管目录，显式 `agyDataDir` 永不参与 GC |
 
@@ -176,27 +177,29 @@ antigravity_send({ transport: 'desktop', message: '...', path_refs: [...] })
 ```powershell
 node scripts/build-client.mjs --check            # bundle 漂移门禁（不写盘）
 node scripts/machine-identity-test.mjs      # 11
-node scripts/offline-test.mjs               # 384（含并发隔离、权限卡片、MCP 注入/同仓 server、日志轮转）
+node scripts/offline-test.mjs               # 462（含并发隔离、原生审批/自动审批、t31 人机边界、全局权限 RPC 签名回归、MCP 注入/同仓 server、日志轮转）
 node scripts/headless-test.mjs              # 53（假 agy --print：argv 形状/超时/截断/环境过滤/续写）
 node scripts/round2-test.mjs                # 21  （加 --live 才连真机）
 node scripts/tool-call-bridge-test.mjs      # 64
 node scripts/desktop-test.mjs               # 61
 node scripts/catalog-test.mjs               # PASS
-node scripts/wake-member-test.mjs           # 12
+node scripts/wake-member-test.mjs           # 17（含唤醒失败退避重试/重启补投/结构性原因不消耗预算/不重发 prompt）
 node scripts/thought-test.mjs               # 8
 node scripts/schema-check.mjs               # 11
-node scripts/output-check.mjs                  # 11/11 tools（79 checks）
+node scripts/output-check.mjs                  # 11/11 tools（84 checks）
 node scripts/wait-progress-test.mjs            # PASS
 node scripts/tool-scope-test.mjs               # PASS
 node scripts/ui-gate.mjs                       # 10 pass / 1 known
-node scripts/build-portable.mjs --verify-only  # ENTRIES=36 VERSION=0.6.1
+node scripts/build-portable.mjs --verify-only  # ENTRIES=36 VERSION=0.6.5
 ```
 
-打包：`node scripts/build-portable.mjs` → `dist/pordlm-dsh-antigravity-bridge-0.6.1.zip`（36 条目，含 LICENSE / `lib/uia-driver.ps1` / CHANGELOG）。
+打包：`node scripts/build-portable.mjs` → `dist/pordlm-dsh-antigravity-bridge-0.6.5.zip`（36 条目，含 LICENSE / `lib/uia-driver.ps1` / CHANGELOG）。
 
 ---
 
 ## 11. 常见故障
+
+- **侧栏面板看不到待审卡片**：0.6.3 起待审列表是**全局**的（不依赖 DSH 会话绑定），面板打开即调 `permissionList`（不带 sessionId），卡片同时显示 DSH 会话 id 与 ACP conversationId；若仍为空，用只读工具 `antigravity_permission`（`action="list"`）核对服务端待审数量。0.6.4 起 `permissionList`/`permissionRespond` 是**全局 RPC**（描述符不带 agent 作用域），无会话绑定时也可调用；若出现 `request_failed`，说明部署的仍是 0.6.3 之前的 bundle，重装即可。**0.6.5 起这两个方法的签名只有 `request`**（不再有 `agent` 形参）：Typert 网关按形参名推断 SRC 描述符，留着 `agent` 会让全局方法在网关侧重新要求 `agentId`；`permissionAuto` 仍保留 `(agent, request)`。决策审计仍记录 owner 与对话 id，并新增本次授权的 `scope`（`once`/`kind`/`all`）与 `callerAgentId`（面板路径为空串）。
 
 | 现象 | 原因 | 处置 |
 |---|---|---|

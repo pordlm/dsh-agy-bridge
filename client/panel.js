@@ -57,6 +57,8 @@ export function createUnavailableBridge(reason = 'remote_unavailable') {
     reply: reject,
     cancel: reject,
     permissionRespond: reject,
+    permissionList: reject,
+    permissionAuto: reject,
     activity: reject,
     nativeActivity: reject,
     authStatus: reject,
@@ -188,6 +190,8 @@ export function createRemoteBridge(source, namespace = 'antigravityBridge') {
     reply: (jobId, options) => invoke('reply', [{ jobId }], options),
     cancel: (jobId, options) => invoke('cancel', [{ jobId }], options),
     permissionRespond: (payload, options) => invoke('permissionRespond', [payload || {}], options),
+    permissionList: (payload, options) => invoke('permissionList', [payload || {}], options),
+    permissionAuto: (payload, options) => invoke('permissionAuto', [payload || {}], options),
     activity: (jobId, options) => invoke('activity', [{ jobId }], options),
     nativeActivity: (sessionId, options) => invoke('nativeActivity', [{ sessionId }], options),
     authStatus: (options) => invoke('authStatus', [], options),
@@ -281,6 +285,11 @@ export function createPanelController(options = {}) {
     permissionBusy: false,
     permissionError: null,
     decidedPermission: null,
+    permissionListPending: [],
+    permissionPendingCount: 0,
+    permissionAuto: { all: false, kinds: [] },
+    selectedPermissionId: null,
+    permissionAutoBusy: false,
     replyText: null,
     replyAvailable: false,
     activityJobId: '',
@@ -322,6 +331,11 @@ export function createPanelController(options = {}) {
       files: Object.freeze(state.files.map((entry) => Object.freeze({ ...entry }))),
       activityEvents: Object.freeze(state.activityEvents.map((entry) => Object.freeze({ ...entry }))),
       thoughts: Object.freeze(state.thoughts.map((entry) => Object.freeze({ ...entry }))),
+      permissionListPending: Object.freeze([...state.permissionListPending]),
+      permissionAuto: Object.freeze({
+        all: Boolean(state.permissionAuto && state.permissionAuto.all),
+        kinds: Object.freeze([...((state.permissionAuto && state.permissionAuto.kinds) || [])]),
+      }),
       capabilities: state.capabilities ? Object.freeze({ ...state.capabilities }) : null,
     });
   }
@@ -452,6 +466,7 @@ export function createPanelController(options = {}) {
         notice: result && result.warning ? result.warning : null,
       });
       void fetchActivity(generation, jobId);
+      void fetchPermissionList(generation, session);
       if (phase === 'replied') {
         await fetchReply(generation, jobId);
         if (disposed || generation !== sessionGeneration || state.jobId !== jobId) return;
@@ -637,6 +652,9 @@ export function createPanelController(options = {}) {
       if (!state.jobId && session) {
         void fetchNativeActivity(generation, session);
         scheduleNativePoll();
+      }
+      if (session) {
+        void fetchPermissionList(generation, session);
       }
       return capabilities;
     } catch (error) {
@@ -921,6 +939,14 @@ export function createPanelController(options = {}) {
       cliAuthStatus: 'unknown',
       cliAuthMessage: null,
       cliAuthFlow: null,
+      permissionBusy: false,
+      permissionError: null,
+      decidedPermission: null,
+      permissionListPending: [],
+      permissionPendingCount: 0,
+      permissionAuto: { all: false, kinds: [] },
+      selectedPermissionId: null,
+      permissionAutoBusy: false,
     });
     if (value && !state.collapsed) scheduleNativePoll();
     return true;
@@ -1112,8 +1138,84 @@ export function createPanelController(options = {}) {
   }
 
   function refresh() {
+    void fetchPermissionList();
     if (!state.jobId) return Promise.resolve({ ok: false, code: 'no_job' });
     return tick();
+  }
+
+  // 0.6.3: the pending list is global - it no longer depends on the session the
+  // panel was opened with (a sidebar with no selectable session still shows it).
+  async function fetchPermissionList(generation = sessionGeneration, session = state.sessionId) {
+    if (disposed || !bridgeUp() || typeof bridge.permissionList !== 'function') return null;
+    try {
+      const result = await bridge.permissionList({}, session ? { session } : undefined);
+      if (disposed || generation !== sessionGeneration) return null;
+      if (!result || result.ok === false) return null;
+      const pending = Array.isArray(result.pending) ? result.pending : [];
+      const pendingCount = Number.isFinite(result.pendingCount) ? result.pendingCount : pending.length;
+      const auto = result.auto && typeof result.auto === 'object'
+        ? {
+            all: result.auto.all === true,
+            kinds: Array.isArray(result.auto.kinds) ? result.auto.kinds.filter((k) => typeof k === 'string' && k !== '') : [],
+          }
+        : { all: false, kinds: [] };
+      const stillSelected =
+        state.selectedPermissionId && pending.some((item) => item && item.permissionId === state.selectedPermissionId);
+      const selectedPermissionId = stillSelected
+        ? state.selectedPermissionId
+        : (pending[0] && pending[0].permissionId) || null;
+      patch({
+        permissionListPending: pending,
+        permissionPendingCount: pendingCount,
+        permissionAuto: auto,
+        selectedPermissionId,
+      });
+      return result;
+    } catch {
+      return null;
+    }
+  }
+
+  function selectPermission(permissionId) {
+    const nextId = typeof permissionId === 'string' && permissionId !== '' ? permissionId : null;
+    if (nextId === state.selectedPermissionId) return;
+    patch({ selectedPermissionId: nextId });
+  }
+
+  async function disablePermissionAuto() {
+    if (disposed || !state.sessionId || !bridgeUp() || typeof bridge.permissionAuto !== 'function') {
+      return { ok: false, code: 'remote_unavailable' };
+    }
+    const generation = sessionGeneration;
+    const session = state.sessionId;
+    patch({ permissionAutoBusy: true, permissionError: null });
+    try {
+      const result = await bridge.permissionAuto({ sessionId: session, enabled: false }, { session });
+      if (disposed || generation !== sessionGeneration || state.sessionId !== session) {
+        return { ok: false, code: 'stale_session' };
+      }
+      if (result && result.ok === false) {
+        patch({ permissionAutoBusy: false, permissionError: result.code || 'permission_failed' });
+        return { ok: false, code: result.code || 'permission_failed' };
+      }
+      const nextAuto = result && result.auto && typeof result.auto === 'object'
+        ? {
+            all: result.auto.all === true,
+            kinds: Array.isArray(result.auto.kinds) ? result.auto.kinds.filter((k) => typeof k === 'string' && k !== '') : [],
+          }
+        : { all: false, kinds: [] };
+      patch({ permissionAutoBusy: false, permissionError: null, permissionAuto: nextAuto });
+      await fetchPermissionList(generation, session);
+      if (state.jobId) await tick();
+      return { ok: true, auto: nextAuto };
+    } catch (error) {
+      if (disposed || generation !== sessionGeneration || state.sessionId !== session) {
+        return { ok: false, code: 'stale_session' };
+      }
+      const code = readErrorCode(error) || 'permission_failed';
+      patch({ permissionAutoBusy: false, permissionError: code });
+      return { ok: false, code };
+    }
   }
 
   function readReply() {
@@ -1383,9 +1485,13 @@ export function createPanelController(options = {}) {
    * path that can approve: agent-facing tools expose `antigravity_permission`
    * with action=list only, so the model can never approve its own request.
    */
-  function decidePermission(decision, optionId) {
+  function decidePermission(decision, optionId, scope) {
     const view = state.view;
-    const pending = view && view.pendingPermission ? view.pendingPermission : null;
+    const listPending = Array.isArray(state.permissionListPending) ? state.permissionListPending : [];
+    const selectedFromList = state.selectedPermissionId
+      ? listPending.find((item) => item && item.permissionId === state.selectedPermissionId)
+      : null;
+    const pending = selectedFromList || (view && view.pendingPermission ? view.pendingPermission : null) || listPending[0] || null;
     if (!pending || !bridgeUp()) return Promise.resolve({ ok: false, code: 'permission_not_pending' });
     const generation = sessionGeneration;
     const permissionId = pending.permissionId;
@@ -1394,7 +1500,7 @@ export function createPanelController(options = {}) {
     return (async () => {
       try {
         const result = await bridge.permissionRespond(
-          { permissionId, decision, ...(optionId ? { optionId } : {}) },
+          { permissionId, decision, ...(optionId ? { optionId } : {}), ...(scope && scope !== 'once' ? { scope } : {}) },
           { session },
         );
         if (disposed || generation !== sessionGeneration) return { ok: false, code: 'stale_session' };
@@ -1402,14 +1508,27 @@ export function createPanelController(options = {}) {
           patch({ permissionBusy: false, permissionError: result.code || 'permission_failed', view: result.view || state.view });
           return { ok: false, code: result.code || 'permission_failed' };
         }
+        const nextPendingList = Array.isArray(result && result.pendingPermissions) ? result.pendingPermissions : state.permissionListPending;
+        const nextPendingCount = Number.isFinite(result && result.pendingCount) ? result.pendingCount : nextPendingList.length;
+        const nextAuto = result && result.auto && typeof result.auto === 'object'
+          ? {
+              all: result.auto.all === true,
+              kinds: Array.isArray(result.auto.kinds) ? result.auto.kinds.filter((k) => typeof k === 'string' && k !== '') : [],
+            }
+          : state.permissionAuto;
         patch({
           permissionBusy: false,
           permissionError: null,
           view: result && result.view ? result.view : state.view,
+          permissionListPending: nextPendingList,
+          permissionPendingCount: nextPendingCount,
+          permissionAuto: nextAuto,
+          selectedPermissionId: (nextPendingList[0] && nextPendingList[0].permissionId) || null,
           decidedPermission: result
             ? { decision: result.decision || decision, decidedBy: result.decidedBy || 'panel', permissionId }
             : state.decidedPermission,
         });
+        void fetchPermissionList(generation, session);
         return { ok: true, permissionId };
       } catch (error) {
         if (disposed || generation !== sessionGeneration) return { ok: false, code: 'stale_session' };
@@ -1427,6 +1546,9 @@ export function createPanelController(options = {}) {
     newIntent,
     cancel,
     decidePermission,
+    selectPermission,
+    disablePermissionAuto,
+    refreshPermissionList: () => fetchPermissionList(),
     refresh,
     refreshNativeActivity: () => fetchNativeActivity(),
     readReply,
@@ -2086,16 +2208,89 @@ export function createPanelComponent({ React, translate = createTranslator(), br
     }
 
     const embedded = Boolean(props && props.embedded);
-    const pendingPermission = state.view && state.view.pendingPermission ? state.view.pendingPermission : null;
+    const listPending = Array.isArray(state.permissionListPending) ? state.permissionListPending : [];
+    const viewPending = state.view && state.view.pendingPermission ? state.view.pendingPermission : null;
+    const selectedFromList = state.selectedPermissionId
+      ? listPending.find((item) => item && item.permissionId === state.selectedPermissionId)
+      : null;
+    const pendingPermission = selectedFromList || viewPending || listPending[0] || null;
+    const pendingCount = Number.isFinite(state.permissionPendingCount)
+      ? Math.max(state.permissionPendingCount, listPending.length, pendingPermission ? 1 : 0)
+      : (listPending.length || (pendingPermission ? 1 : 0));
+    const permissionAuto = state.permissionAuto && typeof state.permissionAuto === 'object'
+      ? state.permissionAuto
+      : { all: false, kinds: [] };
+    const autoKinds = Array.isArray(permissionAuto.kinds) ? permissionAuto.kinds : [];
+    const hasAutoScope = Boolean(permissionAuto.all || autoKinds.length > 0);
+    const autoScopeLabel = permissionAuto.all && autoKinds.length > 0
+      ? `${t('permission.autoScopeAll')} / ${t('permission.autoScopeKind')}`
+      : permissionAuto.all
+        ? t('permission.autoScopeAll')
+        : `${t('permission.autoScopeKind')} (${autoKinds.join(', ')})`;
+
+    const permissionSummaryBar = h(
+      'div',
+      { className: 'antigravity-bridge__permission-bar', 'data-testid': 'permission-summary-bar' },
+      h(
+        'span',
+        { className: 'antigravity-bridge__permission-count', 'data-testid': 'permission-pending-count' },
+        t('permission.pendingCount', { count: pendingCount }),
+      ),
+      listPending.length > 0
+        ? h(
+            'div',
+            { className: 'antigravity-bridge__permission-tabs', role: 'tablist' },
+            listPending.map((item, idx) => {
+              const active = pendingPermission && item.permissionId === pendingPermission.permissionId;
+              return h(
+                'button',
+                {
+                  key: item.permissionId || String(idx),
+                  type: 'button',
+                  className: `antigravity-bridge__permission-tab${active ? ' is-active' : ''}`,
+                  'aria-pressed': active ? 'true' : 'false',
+                  'data-testid': 'permission-pending-item',
+                  'data-permission-id': item.permissionId || '',
+                  onClick: () => controller.selectPermission(item.permissionId),
+                },
+                `#${idx + 1} ${item.title || item.kind || item.permissionId || ''}`,
+              );
+            }),
+          )
+        : null,
+      hasAutoScope
+        ? h(
+            'span',
+            { className: 'antigravity-bridge__permission-auto', 'data-testid': 'permission-auto-badge' },
+            t('permission.autoBadge', { scope: autoScopeLabel }),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'antigravity-bridge__permission-auto-disable',
+                'data-testid': 'permission-auto-disable',
+                'data-action': 'disable-permission-auto',
+                disabled: state.permissionAutoBusy,
+                onClick: () => void controller.disablePermissionAuto(),
+              },
+              t('permission.disableAuto'),
+            ),
+          )
+        : null,
+    );
+
     const permissionOptions = pendingPermission && Array.isArray(pendingPermission.options) ? pendingPermission.options : [];
     const allowOption = permissionOptions.find((option) => option && option.kind === 'allow_once') || permissionOptions.find((option) => option && String(option.kind || '').startsWith('allow'));
     const denyOption = permissionOptions.find((option) => option && option.kind === 'reject_once') || permissionOptions.find((option) => option && String(option.kind || '').startsWith('reject'));
     const permissionDetail = pendingPermission && pendingPermission.detail && typeof pendingPermission.detail === 'object'
       ? pendingPermission.detail
       : null;
-    const permissionDetailCommand = permissionDetail && typeof permissionDetail.command === 'string'
-      ? permissionDetail.command.slice(0, 2000)
+    const rawPermissionCommand = permissionDetail && typeof permissionDetail.command === 'string'
+      ? permissionDetail.command
       : '';
+    const permissionDetailCommand = rawPermissionCommand.slice(0, 2000);
+    const permissionDetailTruncated =
+      rawPermissionCommand.length > 2000 || Boolean(permissionDetail && permissionDetail.truncated);
     const permissionDetailLocations = permissionDetail && Array.isArray(permissionDetail.locations)
       ? permissionDetail.locations
           .map((item) => (item && typeof item.path === 'string' ? (item.line ? `${item.path}:${item.line}` : item.path) : ''))
@@ -2116,6 +2311,13 @@ export function createPanelComponent({ React, translate = createTranslator(), br
           permissionDetailCommand
             ? h('pre', { className: 'antigravity-bridge__permission-command' }, permissionDetailCommand)
             : null,
+          permissionDetailTruncated
+            ? h(
+                'p',
+                { className: 'antigravity-bridge__hint', 'data-testid': 'permission-detail-truncated' },
+                t('permission.detailTruncated'),
+              )
+            : null,
           permissionDetailLocations.length > 0
             ? h(
                 'p',
@@ -2124,6 +2326,7 @@ export function createPanelComponent({ React, translate = createTranslator(), br
               )
             : null,
           h('p', { className: 'antigravity-bridge__permission-hint' }, t('permission.userOnly')),
+          h('p', { className: 'antigravity-bridge__permission-scope-hint' }, t('permission.scopeHint')),
           state.permissionError
             ? h('p', { className: 'antigravity-bridge__permission-error' }, `${t('permission.failed')} ${state.permissionError}`)
             : null,
@@ -2144,6 +2347,26 @@ export function createPanelComponent({ React, translate = createTranslator(), br
               'button',
               {
                 type: 'button',
+                className: 'antigravity-bridge__permission-approve-kind',
+                disabled: state.permissionBusy,
+                onClick: () => void controller.decidePermission('approved', allowOption ? allowOption.optionId : undefined, 'kind'),
+              },
+              t('permission.approveKind'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'antigravity-bridge__permission-approve-all',
+                disabled: state.permissionBusy,
+                onClick: () => void controller.decidePermission('approved', allowOption ? allowOption.optionId : undefined, 'all'),
+              },
+              t('permission.approveAll'),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
                 className: 'antigravity-bridge__permission-reject',
                 disabled: state.permissionBusy,
                 onClick: () => void controller.decidePermission('rejected', denyOption ? denyOption.optionId : undefined),
@@ -2157,6 +2380,7 @@ export function createPanelComponent({ React, translate = createTranslator(), br
       'div',
       { className: 'antigravity-bridge__body' },
       embedded ? null : authBar,
+      permissionSummaryBar,
       banners,
       permissionCard,
       h(
@@ -2318,6 +2542,18 @@ const SIDEBAR_STYLES = `
 .antigravity-sidebar-page__session { display: grid; gap: 6px; color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 500; }
 .antigravity-sidebar-page__session select { width: 100%; height: 32px; min-height: 32px; padding: 4px 10px; }
 .antigravity-sidebar-page__empty { margin: 0; padding: 16px; color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-1); border: 1px dashed var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.28)); border-radius: var(--dsw-alias-radius-md, 8px); line-height: 1.5; }
+.antigravity-sidebar-page__pending { display: grid; gap: 8px; padding: var(--dsw-alias-spacing-lg, 16px); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.28)); border-radius: var(--dsw-alias-radius-md, 8px); }
+.antigravity-sidebar-page__pending-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.antigravity-sidebar-page__pending-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+.antigravity-sidebar-page__pending-card { display: grid; gap: 6px; padding: 12px; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.28)); border-radius: var(--dsw-alias-radius-sm, 6px); }
+.antigravity-sidebar-page__pending-meta { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.antigravity-sidebar-page__pending-meta dt { font-weight: 500; }
+.antigravity-sidebar-page__pending-meta dd { margin: 0; overflow-wrap: anywhere; color: var(--dsw-alias-label-primary); }
+.antigravity-sidebar-page__pending-card pre { margin: 0; padding: 6px 8px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--dsw-alias-bg-layer-1); border-radius: var(--dsw-alias-radius-sm, 6px); }
+.antigravity-sidebar-page__pending-card .antigravity-bridge__permission-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.antigravity-sidebar-page__pending-card .antigravity-bridge__permission-actions button { height: 30px; min-height: 30px; padding: 0 10px; font: inherit; font-size: 12px; color: var(--dsw-alias-label-primary); background: transparent; border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.28)); border-radius: var(--dsw-alias-radius-sm, 6px); cursor: pointer; }
+.antigravity-sidebar-page__pending-card .antigravity-bridge__permission-actions button:disabled { opacity: .6; cursor: default; }
+.antigravity-sidebar-page__pending-card .antigravity-bridge__permission-reject { color: var(--dsw-alias-state-error-primary, #b42318); border-color: var(--dsw-alias-state-error-primary, #b42318); }
 .antigravity-cli-status { display: grid; gap: var(--dsw-alias-spacing-md, 12px); padding: var(--dsw-alias-spacing-lg, 16px); background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.28)); border-radius: var(--dsw-alias-radius-md, 8px); font-size: .84rem; }
 .antigravity-cli-status__title { margin: 0; font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); }
 .antigravity-cli-status__row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--dsw-alias-label-secondary); }
@@ -2662,14 +2898,140 @@ export function createSidebarPage({ React, translate: t, Panel, retainSession, b
     background: 'var(--dsw-alias-bg-layer-1)', border: '1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.28))',
     borderRadius: 'var(--dsw-radius-sm)',
   };
+  const safeBridge = bridge || createUnavailableBridge();
   return function AntigravitySidebarPage({ useSessions }) {
-    if (typeof useSessions !== 'function') {
-      return h('div', { style: pageStyle, role: 'status' }, t('banner.noSession'));
-    }
-    return h(SessionBoundPage, { useSessions });
+    const hasSessions = typeof useSessions === 'function';
+    return h('div', { className: 'antigravity-sidebar-page', style: pageStyle, 'data-antigravity-sidebar-page': '' },
+      h('style', { 'data-antigravity-sidebar-style': 'true' }, SIDEBAR_STYLES),
+      h('div', { className: 'antigravity-sidebar-page__content', style: contentStyle },
+        h(GlobalPendingSection, null),
+        hasSessions
+          ? h(SessionParts, { useSessions })
+          : h('p', { className: 'antigravity-sidebar-page__empty', role: 'status' }, t('sidebar.noSessionsHint')),
+      ),
+    );
   };
 
-  function SessionBoundPage({ useSessions }) {
+  /**
+   * 0.6.3: the pending list is global. It never waits for `useSessions` (the
+   * host may return an empty list, or none at all), and every card names both
+   * the owning DSH session (ownerAgentId) and the ACP conversationId.
+   */
+  function GlobalPendingSection() {
+    const [pending, setPending] = useState([]);
+    const [pendingCount, setPendingCount] = useState(0);
+    const [loaded, setLoaded] = useState(false);
+    const [busyId, setBusyId] = useState('');
+    const [error, setError] = useState(null);
+    useEffect(() => {
+      let cancelled = false;
+      const load = async () => {
+        if (typeof safeBridge.permissionList !== 'function') return;
+        try {
+          const result = await safeBridge.permissionList({});
+          if (cancelled) return;
+          const items = result && Array.isArray(result.pending) ? result.pending : [];
+          setPending(items);
+          setPendingCount(Number.isFinite(result && result.pendingCount) ? result.pendingCount : items.length);
+          setLoaded(true);
+        } catch (err) {
+          if (cancelled) return;
+          setError(readErrorCode(err) || 'permission_list_failed');
+          setLoaded(true);
+        }
+      };
+      void load();
+      const timer = setInterval(() => void load(), 2000);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      return () => {
+        cancelled = true;
+        clearInterval(timer);
+      };
+    }, []);
+    const decide = async (permissionId, decision, scope) => {
+      if (busyId || typeof safeBridge.permissionRespond !== 'function') return;
+      setBusyId(permissionId);
+      setError(null);
+      try {
+        const result = await safeBridge.permissionRespond({ permissionId, decision, scope });
+        if (result && result.ok === false) {
+          setError(result.code || 'permission_failed');
+        } else if (result && Array.isArray(result.pendingPermissions)) {
+          setPending(result.pendingPermissions);
+          setPendingCount(Number.isFinite(result.pendingCount) ? result.pendingCount : result.pendingPermissions.length);
+        }
+      } catch (err) {
+        setError(readErrorCode(err) || 'permission_failed');
+      } finally {
+        setBusyId('');
+      }
+    };
+    const stamp = (value) => {
+      const ms = Number(value);
+      if (!Number.isFinite(ms) || ms <= 0) return '\u2014';
+      try {
+        return `${new Date(ms).toISOString().replace('T', ' ').slice(0, 19)}Z`;
+      } catch {
+        return '\u2014';
+      }
+    };
+    const button = (label, permissionId, decision, scope, testId) =>
+      h('button', {
+        type: 'button',
+        className: decision === 'rejected' ? 'antigravity-bridge__permission-reject' : 'antigravity-bridge__permission-approve',
+        'data-testid': testId,
+        'data-permission-id': permissionId,
+        disabled: busyId !== '' && busyId === permissionId,
+        onClick: () => void decide(permissionId, decision, scope),
+      }, label);
+    const cards = pending.map((item, idx) => {
+      const permissionId = String(item && item.permissionId ? item.permissionId : '');
+      const detail = item && item.detail && typeof item.detail === 'object' ? item.detail : null;
+      const command = detail && typeof detail.command === 'string' ? detail.command.slice(0, 300) : '';
+      const dshSession = String(item && item.ownerAgentId ? item.ownerAgentId : '');
+      const acpConversation = String(item && (item.conversationId || item.sessionId) ? item.conversationId || item.sessionId : '');
+      return h('div', {
+        key: permissionId || String(idx),
+        className: 'antigravity-sidebar-page__pending-card',
+        'data-testid': 'global-pending-card',
+        'data-permission-id': permissionId,
+      },
+        h('p', { className: 'antigravity-bridge__permission-title' }, `${t('permission.title')} · ${permissionId || '\u2014'}`),
+        item && item.title ? h('p', { className: 'antigravity-bridge__permission-name' }, String(item.title)) : null,
+        command ? h('pre', { className: 'antigravity-bridge__permission-command' }, command) : null,
+        h('dl', { className: 'antigravity-sidebar-page__pending-meta' },
+          h('dt', null, t('permission.dshSession')),
+          h('dd', null, dshSession ? h('code', null, dshSession) : '\u2014'),
+          h('dt', null, t('permission.acpConversation')),
+          h('dd', null, acpConversation ? h('code', null, acpConversation) : '\u2014'),
+          h('dt', null, t('permission.createdAt')),
+          h('dd', null, stamp(item && (item.createdAt ?? item.requestedAt))),
+          h('dt', null, t('permission.expiresAt')),
+          h('dd', null, item && item.expiresAt ? stamp(item.expiresAt) : '\u2014'),
+        ),
+        h('p', { className: 'antigravity-bridge__permission-hint' }, t('permission.userOnly')),
+        h('div', { className: 'antigravity-bridge__permission-actions' },
+          button(t('permission.approveOnce'), permissionId, 'approved', 'once', 'global-approve-once'),
+          button(t('permission.approveKind'), permissionId, 'approved', 'kind', 'global-approve-kind'),
+          button(t('permission.approveAll'), permissionId, 'approved', 'all', 'global-approve-all'),
+          button(t('permission.reject'), permissionId, 'rejected', 'once', 'global-reject'),
+        ),
+      );
+    });
+    return h('section', { className: 'antigravity-sidebar-page__pending', 'data-testid': 'global-pending-section' },
+      h('div', { className: 'antigravity-sidebar-page__pending-head' },
+        h('h2', { className: 'antigravity-sidebar-page__pending-title' }, t('permission.globalTitle')),
+        h('span', { className: 'antigravity-bridge__permission-count', 'data-testid': 'global-pending-count' }, t('permission.pendingCount', { count: pendingCount })),
+      ),
+      pendingCount === 0
+        ? h('p', { className: 'antigravity-sidebar-page__empty', role: 'status' }, t(loaded ? 'permission.globalEmpty' : 'permission.globalLoading'))
+        : null,
+      error ? h('p', { className: 'antigravity-bridge__permission-error' }, `${t('permission.failed')} ${error}`) : null,
+      cards,
+    );
+  }
+
+  function SessionParts({ useSessions }) {
     const ids = useSessions((state) => state.ids);
     const byId = useSessions((state) => state.byId);
     const phase = useSessions((state) => state.phase);
@@ -2736,42 +3098,40 @@ export function createSidebarPage({ React, translate: t, Panel, retainSession, b
     const selectedScope = sessionId && scope?.sessionId === sessionId ? scope : null;
     const waiting = (!ids.length && phase !== 'ready') || (sessionId && !selectedScope);
     const bridgeUp = Boolean(cliController || (bridge && bridge.available !== false));
-    return h('div', { className: 'antigravity-sidebar-page', style: pageStyle, 'data-antigravity-sidebar-page': '' },
-      h('style', { 'data-antigravity-sidebar-style': 'true' }, SIDEBAR_STYLES),
-      h('div', { className: 'antigravity-sidebar-page__content', style: contentStyle },
-        h(cliSectionRef.current, {
-          bridgeAvailable: bridgeUp,
-          onRefreshModels: () => panelController.refreshModels(),
-          refreshingModels: panelState.refreshingModels,
-          canRefreshModels: Boolean(selectedScope && !selectedScope.failed && panelState.bridgeAvailable),
-          onPinDesktop: () => panelController.pinDesktopWindow(),
-          pinningDesktop: panelState.pinningDesktop,
-          canPinDesktop: Boolean(selectedScope && !selectedScope.failed && panelState.bridgeAvailable),
-          onDetectDesktop: () => panelController.detectDesktopWindows(),
-          detectingDesktop: panelState.detectingDesktop,
-          canDetectDesktop: Boolean(selectedScope && !selectedScope.failed && panelState.bridgeAvailable),
-          desktopDetectResult: panelState.desktopDetectResult,
-          desktopDetectError: panelState.desktopDetectError,
-          desktopNeedsRepin: Boolean(
-            panelState.desktopError &&
-              (panelState.desktopError.code === 'desktop_target_changed' ||
-                panelState.desktopError.code === 'desktop_target_unverified'),
-          ),
-        }),
-        h('h1', { className: 'antigravity-sidebar-page__title' }, t('title')),
-        h('label', { className: 'antigravity-sidebar-page__session' }, t('sidebar.chooseSession'),
-          h('select', { value: sessionId, onChange: changeSession, disabled: ids.length === 0, style: selectStyle },
-            h('option', { value: '' }, '—'),
-            ids.map((id) => h('option', { key: id, value: id }, `${byId[id]?.displayTitle || id} · ${id.slice(0, 8)}`)),
-          ),
+    return [
+      h(cliSectionRef.current, {
+        key: 'cli',
+        bridgeAvailable: bridgeUp,
+        onRefreshModels: () => panelController.refreshModels(),
+        refreshingModels: panelState.refreshingModels,
+        canRefreshModels: Boolean(selectedScope && !selectedScope.failed && panelState.bridgeAvailable),
+        onPinDesktop: () => panelController.pinDesktopWindow(),
+        pinningDesktop: panelState.pinningDesktop,
+        canPinDesktop: Boolean(selectedScope && !selectedScope.failed && panelState.bridgeAvailable),
+        onDetectDesktop: () => panelController.detectDesktopWindows(),
+        detectingDesktop: panelState.detectingDesktop,
+        canDetectDesktop: Boolean(selectedScope && !selectedScope.failed && panelState.bridgeAvailable),
+        desktopDetectResult: panelState.desktopDetectResult,
+        desktopDetectError: panelState.desktopDetectError,
+        desktopNeedsRepin: Boolean(
+          panelState.desktopError &&
+            (panelState.desktopError.code === 'desktop_target_changed' ||
+              panelState.desktopError.code === 'desktop_target_unverified'),
         ),
-        selectedScope && !selectedScope.failed
-          ? h(Panel, { key: sessionId, sessionId, embedded: true, controller: panelController })
-          : h('p', { className: 'antigravity-sidebar-page__empty', role: 'status' },
-            t(waiting ? 'sidebar.opening' : !ids.length ? 'sidebar.noSessions' : selectedScope?.failed ? 'banner.noSession' : 'sidebar.chooseSession'),
-          ),
+      }),
+      h('h1', { key: 'title', className: 'antigravity-sidebar-page__title' }, t('title')),
+      h('label', { key: 'session', className: 'antigravity-sidebar-page__session' }, t('sidebar.chooseSession'),
+        h('select', { value: sessionId, onChange: changeSession, disabled: ids.length === 0, style: selectStyle },
+          h('option', { value: '' }, '—'),
+          ids.map((id) => h('option', { key: id, value: id }, `${byId[id]?.displayTitle || id} · ${id.slice(0, 8)}`)),
+        ),
       ),
-    );
+      selectedScope && !selectedScope.failed
+        ? h(Panel, { key: `panel-${sessionId}`, sessionId, embedded: true, controller: panelController })
+        : h('p', { key: 'hint', className: 'antigravity-sidebar-page__empty', role: 'status' },
+          t(waiting ? 'sidebar.opening' : !ids.length ? 'sidebar.noSessionsHint' : selectedScope?.failed ? 'banner.noSession' : 'sidebar.chooseSession'),
+        ),
+    ];
   }
 }
 

@@ -154,7 +154,7 @@ agyDataGcRetain: 4
 | `antigravity_wait` | 按 job ID 阻塞等待最终回复；等待超时不会丢失状态或消费回复，后续仍可读取或继续等待。 |
 | `antigravity_read` | 非阻塞读取指定 job 的当前状态、权限记录与已缓存的最终回复。 |
 | `antigravity_list` | 列出当前 DSH 会话归属的 bridge job 元数据，不暴露其他会话记录。 |
-| `antigravity_permission` | **只读**查看当前会话的待审权限请求与最近决策（`action="list"`）。它不提供 approve/reject/allow_always：批准与拒绝只能由人类在面板上点击完成。 |
+| `antigravity_permission` | **只读**查看全局待审权限请求与最近决策（`action="list"`）。它不提供 approve/reject/allow_always：批准与拒绝只能由人类在面板上点击完成。 |
 | `antigravity_run` | Headless 一次性执行：直接跑 `agy --print --output-format stream-json` 并返回最终文本/用量，不建 job、不写 state、不唤醒成员；只认 `result(subtype=success)` 为成功，`--dry-run` 只打印脱敏后的 argv 与 stdin 预览。 |
 | `antigravity_cancel` | 校验 job owner 后向在途 ACP 请求发送取消指令；对于已无活动观察的 `acceptance_unknown`/`accepted`/`prompting` 桌面 job，可解除桥侧窗口锁（`desktop_released_by_user`）。 |
 | `antigravity_config` | 查询 ACP 可用的模型、推理强度选项与能力信息，不发送 prompt。 |
@@ -166,13 +166,17 @@ agyDataGcRetain: 4
 
 `<stateFile>.log` 的 trace 行现在按大小轮转：`logMaxBytes`（默认 `10485760` = 10 MiB，`0` 关闭轮转）超过阈值时在**写入前**把当前文件滚成 `.log.1`、`.log.2` …，最多保留 `logKeep` 个（默认 `3`，范围 0..9；`0` 表示不保留、直接截断当前文件）。轮转失败（文件被占用、权限不足）只写一次 stderr 并继续追加到当前文件，**不会影响派发/唤醒主流程**；`trace()` 自身的任何 IO 异常同样只告警一次。日志仍只含时间戳与阶段/错误码行，不写回复正文与文件内容。轮转按「先 rename 再 append」实现；**多个 DSH 实例共享同一 state 目录并同时轮转时属 best-effort**（可能互相 ENOENT、丢一条已滚动旧日志），不会抛错、不影响派发/唤醒。
 
-### 4.1 权限卡片（`permissionPolicy: 'ask'`，0.6.0 opt-in）
+### 4.1 权限审批（`permissionPolicy: 'ask'`，0.6.0 opt-in；0.6.2 改为原生审批优先）
 
-- **生命周期**：`session/request_permission` 到达 → 生成 `permissionId` 并挂到该 job 的待审队列（同一 job 同时只有一个 pending，重复请求直接 `busy_pending`）→ 人类在面板点击「允许一次 / 拒绝」→ 结果回写 ACP（`selected` 或 `cancelled`）并记录最近决策。payload 含 `title` / `toolCallId` / `kind` / `options` / `requestedAt` / `expiresAt`。
-- **默认拒绝与审计**：无决策时 `permissionTimeoutMs`（默认 `120000`，`0` = 不限时）到期自动按拒绝处理，`decidedBy='timeout'`；每次决策写入 `<stateDir>/permission-audit.jsonl`（超 5 MB 轮转），并在 job 的 `lastPermission` 留痕（谁、何时、结果、optionId）。
-- **授权边界**：模型侧只有只读的 `antigravity_permission`（`action="list"`），不提供 approve/reject/allow_always；面板 RPC `permissionRespond` 只接受 owner 会话的人工入口，跨 owner 一律 `not_owner`。`permissionPolicy` 为 `'reject'`/`'allow_once'` 时不会产生任何卡片，行为与 0.5.7 一致。
-- **重载与取消**：插件重载/退出时所有 pending 置为 `cancelled`（`decidedBy='restart'`/`'shutdown'`），不静默丢弃；取消 job 会立即清掉该 job 的待审请求。
-- **前端改动必须重新生成 bundle**：权限卡片在 `client/panel.js` / `client/locale.js`，改完要跑 `node scripts/build-client.mjs`，否则 `node scripts/build-client.mjs --check` 会在门禁里报漂移。
+- **主路径：DSH 自带审批 UI**（0.6.2）。`antigravity_wait` / `antigravity_send(wait=true)` 在轮询循环内每约 1s 检查 `pendingPermission`，一出现即调用 `ctx.approval.request({ agent, toolName: 'antigravity_permission', reason: 'Antigravity 请求执行：<命令摘要>', signal })`（不必等 180s 超时）：返回 `allowed-once` → 桥侧显式选 `kind === 'allow_once'`（`lastPermission.decidedBy='native-approval'`；若对端只提供 `allow_always` 而无 `allow_once`，**绝不**降级升级为 `allow_always`，不写决策并输出兜底提示+记 finding）；`rejected` → `reject_once`；`cancelled` / `unavailable` / `approval` 服务缺失 → **不写决策**，仅在工具输出追加一行「待审：<命令摘要>（可用 antigravity_permission list 查看；在审批 UI 允许后继续）」。`antigravity_read` 在约 30s 预算内（内置 25s 审批预算）若未获决只放弃本次等待，**保留** `pendingPermission` 给下一次 `wait`/`send`；决定后 `wait`/`read` 会重新读取 job 并返回最新视图。
+- **turn 外只兜底**：`approval.request()` 在 agent 未打开的 turn 里调用会抛 `approval.request() outside an open turn`；此时同样只返回上面那行提示，不做任何常驻 UI。
+- **生命周期、撤旧卡与并发去重**：`session/request_permission` 到达 → 生成 `permissionId` 挂到该 job 的待审队列（新请求取代旧卡时旧 pending 立即置 `cancelled` / `decidedBy='superseded'`，旧审批弹窗同步中止）；同一 `permissionId` 并发只允许一个在途审批，重复调用幂等返回同一结果；决策回写 ACP（`selected` / `cancelled`）。无决策时 `permissionTimeoutMs`（默认 `120000`，`0` = 不限时）到期按拒绝处理（`decidedBy='timeout'`）；每次决策写入 `<stateDir>/permission-audit.jsonl`（超 5 MB 轮转），并在 `lastPermission` 留痕。
+- **幂等与授权边界**：同一 `permissionId` 只生效一次，第二方拿到 `permission_not_pending` 按已决处理；模型侧仍只有只读 `antigravity_permission`（`action="list"`），批准/拒绝只来自 DSH 审批 UI 或 Host 的人工入口。`permissionPolicy` 为 `'reject'`/`'allow_once'` 时不产生任何待审，行为与 0.5.7 一致。
+- **自动审批（会话级 + 配置复核）**：打开后新的权限请求不调用审批 UI，直接 `allow_once`（不降级 `allow_always`）且 `decidedBy='auto'`；请求到达时会按当前配置（`permissionPolicy === 'ask'` 且 `permissionAuto !== false`）复核，关闭配置或关闭会话自动审批后历史 job 不再生效，请求直接进入待审队列。「同类」仅在当前 job 内生效，job 进入终态（完成/失败/取消）时自动清除 `permissionAuto`；「全部 = 本会话生命周期，可在侧栏随时关闭」（点击侧栏面板的「关闭自动」按钮调用 `permissionAuto({ sessionId, enabled: false })`）。
+- **重载与取消**：重载/退出把所有 pending 置 `cancelled`（`decidedBy='restart'`/`'shutdown'`）；取消 job 立即清掉该 job 的待审请求。
+- **待审列表是全局的（0.6.3）**：侧栏 Antigravity 面板一打开就调用 `permissionList` 拉取**全局**待审（不带 `sessionId`），不依赖 `useSessions` 是否返回会话——即使下拉里只有「—」，待审卡片照常显示。每张卡片显示 `permissionId`、标题/命令摘要、`createdAt`/`expiresAt`、**DSH 会话 id**（owner）与 **ACP conversationId**（缺失显示 `—`），并提供「允许一次 / 允许同类 / 允许全部 / 拒绝」四个按钮（走 `permissionRespond`）。`permissionRespond` 默认允许人类面板跨 owner 决策（审计仍记录 `decidedBy='panel'` 与 owner/conversation），只有显式传 `requireOwner: true` 才保持 0.6.2 的「跨 owner 一律拒绝」语义；`permissionAuto` 仍按会话生效。
+- **待审 RPC 不依赖 agent 绑定（0.6.4）**：`permissionList` / `permissionRespond` 在 remote 描述符里是**全局方法**（没有 `scope:{context:'agent'}`，参数只有 `request`），因此面板在「未选择任何 DSH 会话」时也能取到真实待审条数并完成决策，不会再出现 `request_failed`；0.6.5 起这两个方法的**签名只保留 `request`**（不再是 `(agent, request)`）：Typert 网关按形参名推断 SRC 描述符，保留 `agent` 会让网关重新要求 `agentId`（这正是 0.6.3 的 `request_failed` 来源）；因此 `callerAgentId` 恒为空字符串，`requireOwner: true` 在没有调用方身份时**一律拒绝（fail-closed）**。决策审计记录 `decidedBy='panel'`、`ownerAgentId`/`conversationId`，以及本次授权的 `scope`（`once`/`kind`/`all`）与 `callerAgentId`（面板路径写空串而不是缺字段）。`permissionAuto` 仍保留 `(agent, request)`，保持 agent 作用域（只在选定会话后由面板调用，模型侧仍无工具可达）。
+- **前端改动必须重新生成 bundle**：面板文案在 `client/panel.js` / `client/locale.js`，改完要跑 `node scripts/build-client.mjs`，否则 `node scripts/build-client.mjs --check` 会在门禁里报漂移。
 
 ### 4.2 Headless 一次性执行（`antigravity_run`，0.6.0）
 
@@ -276,7 +280,7 @@ mcpServers:
 | `AGY_ACP_HISTORY_REPLAYED` / `AGY_ACP_HISTORY_MULTI_ASSISTANT` / `AGY_ACP_HISTORY_TOOL_ORDER` / `AGY_ACP_HISTORY_HASH_MISMATCH` / `AGY_ACP_HISTORY_SHAPE` | 五类多轮历史失配（真重放、多 assistant、工具顺序、hash 失配、形状不符）；清洁态零 prompt 硬拒。 | 勿重放或篡改历史；必要时调用 `antigravity_reset_session` 或新建会话。 |
 | `AGY_ACP_REBASELINE_LIMIT_EXCEEDED` | 连续重基线次数超过 `MAX_CONSECUTIVE_REBASELINES`（`3`）。 | 新建 DSH 会话。 |
 | `AGY_ACP_PERMISSION_REQUIRED` | ACP 发出权限请求但当前策略拒绝批准（默认 `'reject'`）。 | 评估风险后按需调整 `acpPermissionPolicy` 或改走其他方式。 |
-| `permission_not_pending` / `not_owner` | 权限卡片（`permissionPolicy: 'ask'`）相关：请求已被处理/超时，或该请求属于另一个 DSH 会话。 | 重新打开面板确认当前待审；跨会话一律拒绝代答，只能由请求所属会话的人类面板决定。 |
+| `permission_not_pending` / `not_owner` | 权限卡片（`permissionPolicy: 'ask'`）相关：请求已被处理/超时；`not_owner` 只在调用方显式要求 `requireOwner: true` 时出现。 | 重新打开侧栏面板确认全局待审（不再要求 DSH 会话绑定）；需要严格归属校验时才传 `requireOwner`。 |
 | `AGY_CONCURRENCY_LIMIT` | 已到 `agyMaxConcurrentPrompts` 上限（默认 0 = 不限）。 | 本请求**未派发**、可安全重试；不要自动重发同一 prompt，等前者结束再发。 |
 | `AGY_ISOLATION_DIR_UNAVAILABLE` | 隔离数据目录无法创建/不可写：显式 `agyDataDir` 与自动 `per-instance` 目录**都**抛此错（fail-closed，不降级为 `inherit`）。 | 修正路径或权限；确实不需要隔离时显式改为 `agyIsolation: 'inherit'`。 |
 | `desktop_disabled` / `desktop_target_changed` / `desktop_target_unverified` / `desktop_target_ambiguous` / `desktop_permission_pending` / `desktop_driver_missing` / `desktop_released_by_user` | 桌面通道未启用、目标漂移（含 `driftField`）、校验未通过、多候选歧义、权限等待、缺驱动或已人工释放锁。 | 按提示启用配置、重新 `pin`、在桌面窗口处理权限或人工确认后重试。 |
@@ -296,11 +300,13 @@ mcpServers:
 3. **桌面通道仅单轮真机验证**：多轮连续对话、权限卡、多窗口选择与模型切换尚未经过真机验证。
 4. **`ui-gate` 存在 1 条既有失败**：`scripts/ui-model-integration.test.mjs:872` 的 slot 断言存在 1 条既有失败，与插件功能无关。
 5. **成员会话开局失败无法自愈**：成员会话一旦在开局阶段失败，不会在原会话内自动恢复，需新建会话重新开始。
-6. **派发/session-prompt 层失败不自愈（安全边界）**：当上游网关、唤醒层或本地 `agy` 子进程在派发返回前被打断时，插件只在对应 job 中留下一次可观测的失败记录（`lastInterrupt` / 内存可读并尽力落盘的 `wakeFailureCount`），在派发 / `session/prompt` 层属于一次性失败、不会自愈（仅唤醒投递在 owner 暂未就绪时保留既有 `pending` 等待轮询，不代表已恢复），需由外层（调用方、队长或用户）核对状态后显式重试。插件绝不自动重发 `session/prompt`，因为中断后无法证明对端 agent 未执行该请求。另：`antigravity_cancel` 仅释放 Bridge 侧 `state.locks`（`state.json`），与原生 provider 账本（`native-sessions.json`）相互独立。
+6. **派发/session-prompt 层失败不自愈（安全边界）**：当上游网关、唤醒层或本地 `agy` 子进程在派发返回前被打断时，插件只在对应 job 中留下一次可观测的失败记录（`lastInterrupt` / 内存可读并尽力落盘的 `wakeFailureCount`），在派发 / `session/prompt` 层属于一次性失败、不会自愈（唤醒投递是唯一例外：0.6.2 起失败后按 5s → 20s → 60s 退避自动重试最多 3 次，仍未送达则停在 `wakeState` 为 `failed` 并保留 `pendingWake`，重启/下一轮 tick 只补投一次；重试只重投已缓存的回复文本，不会重发 `session/prompt`），需由外层（调用方、队长或用户）核对状态后显式重试。插件绝不自动重发 `session/prompt`，因为中断后无法证明对端 agent 未执行该请求。另：`antigravity_cancel` 仅释放 Bridge 侧 `state.locks`（`state.json`），与原生 provider 账本（`native-sessions.json`）相互独立。
 7. **MCP 只覆盖 stdio + 只读聚合**：0.6.0 的 MCP 桥只有「配置注入」与同仓只读 server（`bridge_status` / `bridge_relay_brief`，job 明细需显式白名单 + `mcpScope`）；不支持 HTTP/SSE transport、写操作，也不把 MCP server 当 DSH 工具注册，更不提供任何 DSH 团队工具（`send_message`/`claim_task`/`update_task` 是故意不在的）。原生模型路由仍不注入 `mcpServers`。
 9. **暂不支持按日期轮转**：派发/隔离/GC 的 trace 行追加写入 `<stateFile>.log`（与 `state.json` 同目录）。0.6.1 起按大小轮转（`logMaxBytes` 默认 10 MiB、`logKeep` 默认 3，`logMaxBytes: 0` 可关闭），但**没有按天/按小时轮转**，也没有压缩：想按时间归档仍需人工处理。
 10. **切换 `agyDataDir` 后旧数据目录下的 native session 不可恢复**：`native-sessions.json` 里记录的是旧数据目录下的会话账本，换目录（或改 `agyDataLabel`）后这些会话在 agy 侧不可达；`session/resume` 失败错误码与消息可能不同于 `-32002`，需要按 §9 的 ACP 错误表核对后重建会话。
+11. **原生审批卡片摘要限制（Sol-②，已知限制）**：DSH 原生审批卡片仅展示约 240 字命令摘要、无完整参数/文件详情（Host 卡片字段限制，不改协议）；**详情看面板 / `antigravity_permission` list**。
 8. **并发隔离只解决目录争用，不改变会话串行**：`agyIsolation` / `agyDataDir` 解决的是多宿主共用数据目录导致的 `session/new` 冲突；同一会话连续两条 prompt 仍然串行（第二条返回 `busy`），`agyProcessPerSession` 只是把同一进程内的会话状态分开，不会放宽该约束。`agyDataGcRetain` 的 GC 也只在没有在途 job、且未开启 `--process-per-session` 时运行。
+12. **唤醒等待者已消失的会话时只重试约 5 分钟**：`replied` job 的 owner Agent 若一直不在线（例如原会话已关闭、或 job 来自另一个窗口的 agent id），0.6.5 起累计 75 次轮询（默认 `pollMs=4000`）后置 `wakeState='failed'`、`lastInterrupt.code='AGY_WAKE_AGENT_NOT_LIVE'` 并停止重试，避免每 4 秒重写 `state.json` 的无限循环；回复仍可用 `antigravity_read` 按 jobId 取回，重新唤醒需外层再次调用或手工重投。
 
 ## 11. 测试与验证
 
@@ -334,7 +340,7 @@ node scripts/build-portable.mjs --verify-only
 各脚本职责与当前基线：
 
 - `scripts/build-client.mjs`：Web 客户端 bundle 生成器与漂移门禁。`node scripts/build-client.mjs` 生成 `client/index.js`，幂等（连续两次生成字节完全一致、只依赖 Node 内置与仓内模块）；`--check` 只比对不写盘，漂移时退出码 1 并给出 hunk 位置；`--print` 输出到 stdout；`--root <dir>` 可对另一份检出执行同一套校验。
-- `scripts/offline-test.mjs`：384 例离线回归测试（含 MCP 注入、同仓 server 协议与日志轮转用例），覆盖协议交互、多轮语义、权限策略与权限卡片、附件校验、思考隔离、状态恢复与并发隔离（默认值/非法值/目录布局/同会话串行/并发上限/GC，以及共享数据目录复现 `session/new` 冲突、`per-instance` 消除冲突的假 ACP 夹具）。
+- `scripts/offline-test.mjs`：462 例离线回归测试（含 MCP 注入、同仓 server 协议与日志轮转用例），覆盖协议交互、多轮语义、权限策略与权限卡片、附件校验、思考隔离、状态恢复与并发隔离（默认值/非法值/目录布局/同会话串行/并发上限/GC，以及共享数据目录复现 `session/new` 冲突、`per-instance` 消除冲突的假 ACP 夹具）。
 - `scripts/headless-test.mjs`：53 例离线测试，用假 `agy --print` 覆盖 headless 的 argv 形状（`--print=` / stdin 二选一、`--print-timeout` 带单位、拒绝 acp 专属开关）、success/error/退出码判定、非 JSON 行、EOF 截断、8 MB 超长行、超时强杀、`--dry-run` 脱敏、不写 state、环境变量过滤、数据目录预检、`allow_resume` 复制与会话透传、并发上限与计数器释放。
 - `scripts/schema-check.mjs`：DSH 工具 JSON Schema 子集预检，校验全部 11 个已注册工具的参数与输出 schema。
 - `scripts/output-check.mjs`：用真实 `AntigravityBridgeService` 驱动 11 个工具的输出 schema 与渲染（含 headless dry-run 与权限只读面），断言每个工具都命中它自己的 outputSchema（11 个工具 / 79 项检查）。
@@ -352,7 +358,7 @@ node scripts/build-portable.mjs --verify-only
 
 ## 12. 版本与变更
 
-当前版本：**`0.6.1`**。完整变更历史见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**`0.6.5`**。完整变更历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 13. License
 
