@@ -5,6 +5,16 @@ All notable changes to `@pordlm/dsh-antigravity-bridge` will be documented in th
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.6] - 2026-12-03
+
+### Changed
+
+- **README 重写**：开头直接讲「把本机 gy 接进 DSH」与七项能力，新增两张面板截图（ssets/readme/panel-permission.png、ssets/readme/dispatch.png），把「边界与安全」整节后移，事实一条未删。
+- package.json 的 iles 增加 ssets/readme/*.png，截图随 npm 包与便携包分发；便携包条目数 36 → 38。
+
+### Notes
+
+- 纯文档与打包改动，运行时行为与 0.6.5 完全一致（无 lib/、client/ 变更）。
 ## [0.6.5] - 2026-12-02
 
 ### Fixed
@@ -155,3 +165,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - 修复重放时跳过 assistant reasoning 块、内联思考隔离及面板文案与样式打磨（来自未打 tag 提交 `6a9bb56`）。
+

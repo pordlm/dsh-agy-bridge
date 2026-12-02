@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_ROOT = resolve(__dirname, '..')
 
-const WHITELIST_DIRS = new Set(['lib', 'client', 'locale', 'preset', 'docs'])
+const WHITELIST_DIRS = new Set(['lib', 'client', 'locale', 'preset', 'docs', 'assets'])
 const WHITELIST_FILES = new Set([
   'CHANGELOG.md',
   'README.md',
@@ -148,3 +148,4 @@ if (forbidden.length > 0) {
     rmSync(stageRoot, { recursive: true, force: true })
   }
 }
+
